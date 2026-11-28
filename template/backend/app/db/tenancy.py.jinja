@@ -39,6 +39,7 @@ The rules (``POLICIES``) mirror the application's access model:
 * a row is not created with a value only the system grants (a public demo, a default
   knowledge base, a storage migration in progress): column privileges stop updates only;
 * the audit log is append-only: the application can write it, not read it.
+* the outbox of events to deliver is closed: only system sessions write and read it.
 
 Policies are declared here and applied by migrations (``segregation_statements``); a change to
 them ships with a migration that applies them again. ``tests/test_segregation_postgres.py``
@@ -78,8 +79,13 @@ USER_SETTING = "app.current_user_id"
 ORGANIZATION_SETTING = "app.current_organization_id"
 PRINCIPAL_SETTING = "app.current_principal"
 POLICY_PREFIX = "keelstone_"
-# Tables the application login must not touch at all.
-CLOSED_TABLES = ("alembic_version",)
+# Tables the application login must not touch at all (no privilege), with the reason.
+CLOSED_TABLES: dict[str, str] = {
+    "alembic_version": "migrations, run by the owner login",
+    # Its rows name e-mail addresses and what to send them; written and delivered by system
+    # sessions only (app/services/outbox.py), so a request cannot read or forge an event.
+    "outbox_events": "transactional outbox, system sessions only",
+}
 
 # Policies name the security schema "@"; table_statements writes the real one.
 S = "@"
@@ -655,6 +661,16 @@ def _column_statements(
     ]
 
 
+def closing_statements(table: str) -> list[str]:
+    """A table of ``CLOSED_TABLES``: no privilege, and row level security without a policy, so a
+    grant added by mistake still shows the application login no row. The owner login, which
+    owns the tables and runs the migrations, is not subject to it. Idempotent."""
+    return [
+        f'ALTER TABLE "{table}" ENABLE ROW LEVEL SECURITY',
+        f'REVOKE ALL ON "{table}" FROM "{TENANT_ROLE}"',
+    ]
+
+
 def segregation_statements(tables: set[str], schema: str = "public") -> list[str]:
     """Everything a migration applies, for the tables the database has."""
     security = security_schema(schema)
@@ -663,7 +679,7 @@ def segregation_statements(tables: set[str], schema: str = "public") -> list[str
     statements.append(f'GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA "{security}" TO "{TENANT_ROLE}"')
     for table in sorted(tables):
         if table in CLOSED_TABLES:
-            statements.append(f'REVOKE ALL ON "{table}" FROM "{TENANT_ROLE}"')
+            statements += closing_statements(table)
         else:
             statements += table_statements(table, schema)
     return statements
@@ -671,7 +687,9 @@ def segregation_statements(tables: set[str], schema: str = "public") -> list[str
 
 def removal_statements(tables: set[str], schema: str = "public") -> list[str]:
     """Undo ``segregation_statements`` (migration downgrade); the roles are kept."""
-    statements = []
+    statements = [
+        f'ALTER TABLE "{table}" DISABLE ROW LEVEL SECURITY' for table in sorted(tables & set(CLOSED_TABLES))
+    ]
     for table in sorted(tables - set(CLOSED_TABLES)):
         statements.append(_drop_policies(table, schema))
         statements.append(f'ALTER TABLE "{table}" DISABLE ROW LEVEL SECURITY')

@@ -11,8 +11,9 @@
 """
 
 import logging
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
@@ -25,6 +26,9 @@ system_logger = logging.getLogger("app.db.system")
 
 # Marks the sessions of the application login; read by the listener in app/db/tenancy.py.
 REQUEST_SESSION = "keelstone_request"
+
+# A way to open a session, for work that opens several (workers, the command line, tests).
+SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
 
 
 def _engine(url: str) -> AsyncEngine:
@@ -95,6 +99,27 @@ async def system_session(reason: str) -> AsyncGenerator[AsyncSession, None]:
 
 
 @asynccontextmanager
+async def worker_sessions(*, pooled: bool = True) -> AsyncGenerator[SessionFactory, None]:
+    """Keelstone: owner sessions for one unit of worker work (a task run), on one engine.
+
+    The engine is created in the running event loop and disposed when the block ends, so no
+    connection crosses a fork or an event loop (Celery runs each task in its own loop). Within
+    the block the sessions share it: with ``pooled`` one connection is reused from session to
+    session, instead of an engine and a connection for each (the outbox opens three sessions
+    per event).
+    """
+    pool: dict[str, Any] = {"pool_size": 1, "max_overflow": 1} if pooled else {"poolclass": NullPool}
+    worker_engine = create_async_engine(
+        settings.DATABASE_URL, echo=False, hide_parameters=not settings.DEBUG, **pool
+    )
+    factory = async_sessionmaker(worker_engine, class_=AsyncSession, expire_on_commit=False)
+    try:
+        yield lambda: _managed_session(factory)
+    finally:
+        await worker_engine.dispose()
+
+
+@asynccontextmanager
 async def get_worker_db_context() -> AsyncGenerator[AsyncSession, None]:
     """Get a short-lived owner session for background workers (Celery/Taskiq/ARQ).
 
@@ -102,34 +127,9 @@ async def get_worker_db_context() -> AsyncGenerator[AsyncSession, None]:
     cross-fork / cross-event-loop connection issues.  The engine is disposed
     automatically when the context manager exits.
     """
-    worker_engine = create_async_engine(
-        settings.DATABASE_URL,
-        echo=False,
-        poolclass=NullPool,
-        hide_parameters=not settings.DEBUG,
-    )
-    factory = async_sessionmaker(
-        worker_engine,
-        class_=AsyncSession,
-        expire_on_commit=False,
-    )
-    async with factory() as session:
-        try:
-            yield session
-            await session.commit()
-        except AppException:
-            # An expected outcome (not found, forbidden, conflict): undo, no error log.
-            await session.rollback()
-            raise
-        except Exception:
-            logger.exception("DB session error, rolling back")
-            try:
-                await session.rollback()
-            except Exception:
-                logger.exception("DB session rollback failed")
-            raise
-        finally:
-            await worker_engine.dispose()
+    # Keelstone: the session lifecycle of every other session (commit, rollback, logs).
+    async with worker_sessions(pooled=False) as sessions, sessions() as session:
+        yield session
 
 
 async def close_db() -> None:

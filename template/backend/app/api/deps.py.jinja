@@ -78,8 +78,8 @@ from app.services.conversation_share import ConversationShareService
 def get_user_service(db: DBSession, background: BackgroundTasks) -> UserService:
     """Create UserService instance with database session.
 
-    Keelstone: account e-mails are sent as background tasks, after the request's transaction
-    committed and the response was sent (``UserService._mail``).
+    Keelstone: account e-mails are written to the outbox with the change and delivered after
+    the request's transaction committed and the response was sent (``UserService._send_soon``).
     """
     return UserService(db, background)
 

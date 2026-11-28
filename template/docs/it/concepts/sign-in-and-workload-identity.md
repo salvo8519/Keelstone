@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/sign-in-and-workload-identity.md source_hash: 23dfade918a5 -->
+<!-- i18n source: concepts/sign-in-and-workload-identity.md source_hash: 66fbbad4441b -->
 # Accesso e identità dei workload
 
 Le persone accedono con una password o tramite il provider di identità della propria azienda.
@@ -81,10 +81,13 @@ link inviati in precedenza. Il frontend non ha una pagina per i link di accesso
 (`/auth/magic-link`): un progetto che li offre costruisce quella pagina, che legge il frammento.
 
 Le e-mail dell'account (benvenuto, avviso di una registrazione con un indirizzo già noto, link
-di conferma, avvisi, link di reset e di accesso) partono dopo la richiesta, una volta confermata
-la sua transazione e inviata la risposta (background task di FastAPI). Una richiesta che
-fallisce non invia nulla, nessuna riga resta bloccata mentre un provider risponde, e il tempo
-della risposta non dipende da quante e-mail la richiesta invia.
+di conferma, avvisi, link di reset e di accesso) sono eventi della
+[outbox transazionale](outbox.md), scritti nella transazione della modifica. Una richiesta che
+fallisce non invia nulla, e una modifica confermata viene notificata anche se il processo si
+ferma subito dopo il commit. Le invia il worker: la richiesta glielo chiede appena inviata la
+risposta, quindi nessuna riga resta bloccata mentre un provider risponde e il tempo della
+risposta non dipende da quante e-mail la richiesta invia. I link vengono creati al momento
+dell'invio: l'outbox non conserva alcun token.
 
 Il single sign-on si basa su questo: un account non resta mai su un indirizzo che il suo utente
 non controlla, in attesa che il titolare di quell'indirizzo lo usi. Per gli account il cui

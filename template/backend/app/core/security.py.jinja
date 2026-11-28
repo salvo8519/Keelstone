@@ -267,12 +267,27 @@ MAGIC_LINK_TTL = timedelta(minutes=15)
 EMAIL_CHANGE_TTL = timedelta(hours=1)
 
 
+def link_expiry(
+    ttl: timedelta, *, expires_delta: timedelta | None = None, expires_at: datetime | None = None
+) -> datetime:
+    """Keelstone: the expiry of a link sent by e-mail.
+
+    An absolute ``expires_at`` wins: the outbox fixes it at the first attempt to send the link
+    (app/services/account_emails.py), so every attempt mints the same token whatever the clock
+    of the worker that sends it.
+    """
+    if expires_at is not None:
+        return expires_at
+    return datetime.now(UTC) + (expires_delta or ttl)
+
+
 def create_password_reset_token(
     subject: str | Any,
     current_password_hash: str | None,
     *,
     address: str,
     expires_delta: timedelta | None = None,
+    expires_at: datetime | None = None,
 ) -> str:
     """Single-use JWT for password reset.
 
@@ -284,7 +299,7 @@ def create_password_reset_token(
     Keelstone: the ``cur`` claim binds it to the address it is sent to (:func:`address_digest`):
     once the account's address changes, a link sent to the previous one no longer works.
     """
-    expire = datetime.now(UTC) + (expires_delta or PASSWORD_RESET_TTL)
+    expire = link_expiry(PASSWORD_RESET_TTL, expires_delta=expires_delta, expires_at=expires_at)
     to_encode = {
         "exp": expire,
         "sub": str(subject),
@@ -301,6 +316,7 @@ def create_magic_link_token(
     *,
     address: str,
     expires_delta: timedelta | None = None,
+    expires_at: datetime | None = None,
 ) -> str:
     """Sign-in-by-email JWT. Short-lived (15 min default).
 
@@ -312,7 +328,7 @@ def create_magic_link_token(
     Keelstone: the ``cur`` claim binds it to the address it is sent to, as a reset link; a
     confirmed change of address also raises the epoch.
     """
-    expire = datetime.now(UTC) + (expires_delta or MAGIC_LINK_TTL)
+    expire = link_expiry(MAGIC_LINK_TTL, expires_delta=expires_delta, expires_at=expires_at)
     to_encode = {
         "exp": expire,
         "sub": str(subject),
@@ -334,7 +350,9 @@ def address_digest(email: str) -> str:
     return hashlib.sha256(email.lower().encode("utf-8")).hexdigest()[:16]
 
 
-def create_email_change_token(user: Any, new_email: str, expires_delta: timedelta | None = None) -> str:
+def create_email_change_token(
+    user: Any, new_email: str, expires_delta: timedelta | None = None, *, expires_at: datetime | None = None
+) -> str:
     """Keelstone: the link that confirms ``new_email`` for ``user``, sent to the new address.
 
     Bound to the user, the new address, the address in force (``cur``, single use), the
@@ -342,7 +360,7 @@ def create_email_change_token(user: Any, new_email: str, expires_delta: timedelt
     the magic-link epoch (``mle``), which every confirmed change raises: after a change from A
     to B and back to A, a link issued while the address was A the first time is void.
     """
-    expire = datetime.now(UTC) + (expires_delta or EMAIL_CHANGE_TTL)
+    expire = link_expiry(EMAIL_CHANGE_TTL, expires_delta=expires_delta, expires_at=expires_at)
     to_encode = {
         "exp": expire,
         "sub": str(user.id),

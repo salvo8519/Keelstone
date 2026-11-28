@@ -112,11 +112,13 @@ class EmailService:
         context: dict[str, Any],
         force: bool = False,
         language: str | None = None,
+        delivery_id: str | None = None,
     ) -> SendResult:
         """`force=True` skips category opt-out checks — use for critical notifications.
 
         Keelstone: the email is written in ``language`` (the recipient's saved preference) when
-        given and supported, otherwise in the language of the current request.
+        given and supported, otherwise in the language of the current request. ``delivery_id``
+        is the id of the outbox event that sends it (``EmailMessage.delivery_id``).
         """
         subject, html, text = render_email(key.value, context, self.language(language))
 
@@ -129,6 +131,7 @@ class EmailService:
             text=text,
             reply_to=getattr(settings, "EMAIL_REPLY_TO", None),
             tags=[_CATEGORIES[key].value, key.value],
+            delivery_id=delivery_id,
         )
 
         result = await self.provider.send(message)
@@ -144,17 +147,20 @@ class EmailService:
         return supported(preferred) or current_language()
 
     async def send_welcome(
-        self, *, to: str, name: str, login_url: str, language: str | None = None
+        self, *, to: str, name: str, login_url: str, language: str | None = None,
+        delivery_id: str | None = None,
     ) -> SendResult:
         return await self.send(
             key=EmailKey.WELCOME,
             to=to,
             context={"name": name, "login_url": login_url, "app_name": "{{ project_name }}"},
             language=language,
+            delivery_id=delivery_id,
         )
 
     async def send_password_reset(
-        self, *, to: str, name: str, reset_url: str, language: str | None = None
+        self, *, to: str, name: str, reset_url: str, language: str | None = None,
+        delivery_id: str | None = None,
     ) -> SendResult:
         expires_in = duration_text(PASSWORD_RESET_TTL, self.language(language))
         return await self.send(
@@ -162,10 +168,12 @@ class EmailService:
             to=to,
             context={"name": name, "reset_url": reset_url, "expires_in": expires_in, "app_name": "{{ project_name }}"},
             language=language,
+            delivery_id=delivery_id,
         )
 
     async def send_account_exists(
-        self, *, to: str, name: str, login_url: str, reset_url: str, language: str | None = None
+        self, *, to: str, name: str, login_url: str, reset_url: str, language: str | None = None,
+        delivery_id: str | None = None,
     ) -> SendResult:
         """Keelstone: someone tried to register with an address that has an account."""
         return await self.send(
@@ -178,10 +186,12 @@ class EmailService:
                 "app_name": "{{ project_name }}",
             },
             language=language,
+            delivery_id=delivery_id,
         )
 
     async def send_magic_link(
-        self, *, to: str, name: str, magic_url: str, language: str | None = None
+        self, *, to: str, name: str, magic_url: str, language: str | None = None,
+        delivery_id: str | None = None,
     ) -> SendResult:
         """Keelstone: upstream sent the sign-in link with the welcome template."""
         expires_in = duration_text(MAGIC_LINK_TTL, self.language(language))
@@ -190,10 +200,12 @@ class EmailService:
             to=to,
             context={"name": name, "magic_url": magic_url, "expires_in": expires_in, "app_name": "{{ project_name }}"},
             language=language,
+            delivery_id=delivery_id,
         )
 
     async def send_email_change(
-        self, *, to: str, name: str, confirm_url: str, language: str | None = None
+        self, *, to: str, name: str, confirm_url: str, language: str | None = None,
+        delivery_id: str | None = None,
     ) -> SendResult:
         """Keelstone: the link that confirms a new address, sent to that address."""
         expires_in = duration_text(EMAIL_CHANGE_TTL, self.language(language))
@@ -202,10 +214,12 @@ class EmailService:
             to=to,
             context={"name": name, "confirm_url": confirm_url, "expires_in": expires_in, "app_name": "{{ project_name }}"},
             language=language,
+            delivery_id=delivery_id,
         )
 
     async def send_email_change_requested(
-        self, *, to: str, name: str, new_email: str, login_url: str, language: str | None = None
+        self, *, to: str, name: str, new_email: str, login_url: str, language: str | None = None,
+        delivery_id: str | None = None,
     ) -> SendResult:
         """Keelstone: notice to the address in force that a change to ``new_email`` was asked.
 
@@ -216,10 +230,12 @@ class EmailService:
             to=to,
             context={"name": name, "new_email": new_email, "login_url": login_url, "app_name": "{{ project_name }}"},
             language=language,
+            delivery_id=delivery_id,
         )
 
     async def send_email_changed(
-        self, *, to: str, name: str, new_email: str, language: str | None = None
+        self, *, to: str, name: str, new_email: str, language: str | None = None,
+        delivery_id: str | None = None,
     ) -> SendResult:
         """Keelstone: notice to the previous address that the account now uses ``new_email``."""
         return await self.send(
@@ -227,6 +243,7 @@ class EmailService:
             to=to,
             context={"name": name, "new_email": new_email, "app_name": "{{ project_name }}"},
             language=language,
+            delivery_id=delivery_id,
         )
 
     async def send_invitation(

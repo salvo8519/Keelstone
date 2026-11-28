@@ -161,3 +161,75 @@ class TestMigrations:
         assert column == "false"
         assert trigger == f"{POLICY_PREFIX}token_epoch_never_decreases"
         assert (magic_link_trigger is not None) == bool(has_magic_links)
+
+    @staticmethod
+    def _alembic(*args: str) -> None:
+        result = subprocess.run([sys.executable, "-m", "alembic", *args], capture_output=True, text=True, cwd=".")
+        assert result.returncode == 0, f"alembic {' '.join(args)} failed:\n{result.stderr}"
+
+    @staticmethod
+    def _closed_tables_state() -> dict[str, tuple[bool, bool]]:
+        """Each existing table of CLOSED_TABLES: (row level security on, any privilege of the
+        application role)."""
+        from sqlalchemy import create_engine, text
+
+        from app.core.config import settings
+        from app.db.tenancy import CLOSED_TABLES, TENANT_ROLE
+
+        engine = create_engine(settings.DATABASE_URL_SYNC, connect_args={"connect_timeout": 5})
+        try:
+            with engine.connect() as connection:
+                rows = connection.execute(
+                    text(
+                        "SELECT c.relname, c.relrowsecurity, EXISTS (SELECT 1 FROM information_schema."
+                        "role_table_grants g WHERE g.table_name = c.relname AND g.grantee = :role)"
+                        " FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace"
+                        " WHERE n.nspname = 'public' AND c.relname = ANY(:tables)"
+                    ),
+                    {"role": TENANT_ROLE, "tables": list(CLOSED_TABLES)},
+                ).all()
+        finally:
+            engine.dispose()
+        return {name: (rls, granted) for name, rls, granted in rows}
+
+    @staticmethod
+    def _set_rls(table: str, enabled: bool) -> None:
+        from sqlalchemy import create_engine, text
+
+        from app.core.config import settings
+
+        engine = create_engine(settings.DATABASE_URL_SYNC, connect_args={"connect_timeout": 5})
+        try:
+            with engine.begin() as connection:
+                action = "ENABLE" if enabled else "DISABLE"
+                connection.execute(text(f'ALTER TABLE "{table}" {action} ROW LEVEL SECURITY'))
+        finally:
+            engine.dispose()
+
+    def test_every_closed_table_is_closed_after_an_upgrade(self):
+        """Keelstone (issue #14): no privilege and row level security on every closed table."""
+        from app.db.tenancy import CLOSED_TABLES
+
+        self._alembic("upgrade", "head")
+
+        state = self._closed_tables_state()
+        assert set(state) == set(CLOSED_TABLES)
+        assert all(rls and not granted for rls, granted in state.values()), state
+
+    def test_a_database_migrated_before_the_outbox_is_closed_the_same_way(self):
+        """A database that ran k0004 before closed tables got row level security has it off on
+        alembic_version: k0011 closes it too, and its downgrade leaves it as k0004 leaves a new
+        database."""
+        self._alembic("upgrade", "head")
+        try:
+            self._alembic("downgrade", "k0010_email_verified")
+            self._set_rls("alembic_version", enabled=False)  # the state k0004 used to leave
+
+            self._alembic("upgrade", "head")
+            assert self._closed_tables_state()["alembic_version"] == (True, False)
+            self._alembic("downgrade", "k0010_email_verified")
+            assert self._closed_tables_state()["alembic_version"] == (True, False)
+        finally:
+            # A failed assertion must not leave the shared database half migrated for the
+            # tests that follow.
+            self._alembic("upgrade", "head")

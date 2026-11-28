@@ -9,11 +9,17 @@ from app.services.email.providers.base import EmailMessage, SendResult
 
 logger = logging.getLogger(__name__)
 
+# Keelstone: seconds the Resend client waits for an answer (the SDK's default is 30). Below the
+# outbox handler timeout (60 seconds, app/services/outbox.py): the send runs in a thread, which
+# the handler timeout cannot stop, so the HTTP call must end first.
+REQUEST_TIMEOUT_SECONDS = 20
+
 
 class ResendProvider:
     def __init__(self, api_key: str) -> None:
         import resend as resend_sdk
         resend_sdk.api_key = api_key
+        resend_sdk.default_http_client = resend_sdk.RequestsClient(timeout=REQUEST_TIMEOUT_SECONDS)
         self._resend = resend_sdk
 
     async def send(self, message: EmailMessage) -> SendResult:
@@ -37,7 +43,13 @@ class ResendProvider:
             params["tags"] = [{"name": "type", "value": t} for t in message.tags]
 
         try:
-            resp = await asyncio.to_thread(self._resend.Emails.send, params)
+            # Keelstone: the outbox event id as idempotency key, so a retry after a crash is not
+            # sent twice by Resend (keys are kept by Resend for 24 hours). Every attempt of an
+            # event builds the same message (app/services/account_emails.py), so a repeat of an
+            # accepted message is answered with the original result; a repeat while the first
+            # call still runs answers 409 and is retried later like any other failure.
+            options = {"idempotency_key": message.delivery_id} if message.delivery_id else None
+            resp = await asyncio.to_thread(self._resend.Emails.send, params, options)
             msg_id = resp.get("id", str(uuid.uuid4()))
             logger.info(
                 "resend_email_sent",

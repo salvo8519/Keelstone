@@ -1,0 +1,74 @@
+{%- if enable_teams and use_postgresql %}
+"""transactional outbox (Keelstone)
+
+Revision ID: k0011_outbox_events
+Revises: k0010_email_verified
+Create Date: 2026-11-28T00:00:00+00:00
+
+Creates outbox_events: events written in the transaction of the change that causes them (the
+account e-mails) and delivered by the workers with retries (app/services/outbox.py). The table
+is closed to the application login (CLOSED_TABLES in app/db/tenancy.py): it gets no privilege.
+
+Every closed table also gets row level security without a policy (closing_statements), so a
+privilege granted by mistake still shows the application login no row. k0004 applies the rules
+of the tenancy module as they are when it runs: a database created before this change got only
+the revocation on alembic_version, a new one gets both. This migration closes every table of
+CLOSED_TABLES that exists, so both end in the same state. Its downgrade removes the outbox only
+and leaves alembic_version closed, as k0004 leaves it on a new database (the downgrade of k0004
+opens it again).
+"""
+
+import sqlalchemy as sa
+from alembic import op
+from sqlalchemy.dialects import postgresql
+
+from app.db.tenancy import CLOSED_TABLES, closing_statements, segregation_statements
+
+revision = "k0011_outbox_events"
+down_revision = "k0010_email_verified"
+branch_labels = None
+depends_on = None
+
+
+def upgrade() -> None:
+    op.create_table(
+        "outbox_events",
+        sa.Column("id", postgresql.UUID(as_uuid=True), nullable=False),
+        sa.Column("kind", sa.String(length=100), nullable=False),
+        sa.Column("payload", postgresql.JSONB(), nullable=False),
+        sa.Column("idempotency_key", sa.String(length=200), nullable=False),
+        sa.Column("attempts", sa.Integer(), server_default="0", nullable=False),
+        sa.Column("next_attempt_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=True),
+        sa.Column("first_attempt_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("sent_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("finished_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("last_error", sa.String(length=500), nullable=True),
+        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+        sa.PrimaryKeyConstraint("id", name=op.f("outbox_events_pkey")),
+        sa.UniqueConstraint("idempotency_key", name=op.f("outbox_events_idempotency_key_key")),
+    )
+    op.create_index(op.f("outbox_events_created_at_idx"), "outbox_events", ["created_at"])
+    op.create_index(
+        "outbox_events_due_idx",
+        "outbox_events",
+        ["next_attempt_at"],
+        postgresql_where=sa.text("sent_at IS NULL AND next_attempt_at IS NOT NULL"),
+    )
+    op.create_index(
+        "outbox_events_finished_at_idx",
+        "outbox_events",
+        ["finished_at"],
+        postgresql_where=sa.text("finished_at IS NOT NULL"),
+    )
+    op.execute("SET LOCAL check_function_bodies = off")
+    for statement in segregation_statements({"outbox_events"}):
+        op.execute(statement)
+    existing = set(sa.inspect(op.get_bind()).get_table_names())
+    for table in sorted(set(CLOSED_TABLES) & existing):
+        for statement in closing_statements(table):
+            op.execute(statement)
+
+
+def downgrade() -> None:
+    op.drop_table("outbox_events")
+{%- endif %}

@@ -148,6 +148,9 @@ class TestUserServiceRegistrationWithOrg:
         db.add = MagicMock()
         db.flush = AsyncMock()
         db.refresh = AsyncMock()
+        # Keelstone: a system session, as registration uses (the welcome e-mail goes to the
+        # outbox, which a request session cannot write).
+        db.info = {}
         return db
 
     @pytest.mark.anyio

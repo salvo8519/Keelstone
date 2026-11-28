@@ -57,6 +57,7 @@ from app.db.tenancy import TENANT_ROLE, Principal, _principal, segregation_state
 class SegregatedDatabase:
     system: async_sessionmaker[AsyncSession]  # the owner login, outside the policies
     app: async_sessionmaker[AsyncSession]  # the application role, under the policies
+    schema: str = "public"  # the throwaway schema, for engines a test creates itself
 
 
 @asynccontextmanager
@@ -88,6 +89,7 @@ async def segregated_database() -> AsyncIterator[SegregatedDatabase]:
             app=async_sessionmaker(
                 app_engine, class_=AsyncSession, expire_on_commit=False, info={REQUEST_SESSION: True}
             ),
+            schema=schema,
         )
     finally:
         await app_engine.dispose()

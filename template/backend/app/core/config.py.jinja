@@ -72,6 +72,11 @@ SECRETS_WHEN_DEPLOYED = (
 # (the user's token version) on every request, but a revoked session keeps a token already
 # held by a browser or a program until it expires; refresh tokens carry the long sessions.
 MAX_DEPLOYED_ACCESS_TOKEN_MINUTES = 60
+{%- if enable_email %}
+# Keelstone: providers that deliver e-mail. Any other EMAIL_PROVIDER selects the development log
+# provider (app/services/email/__init__.py), which a deployed environment refuses.
+EMAIL_DELIVERY_PROVIDERS = frozenset({"smtp"{% if email_provider == "resend" %}, "resend"{% endif %}})
+{%- endif %}
 # Credentials that may be left empty (S3 from the instance role, for example) but, when set,
 # must be real: the Kubernetes secret ships the S3 keys as "CHANGE_ME", garage/development.env
 # publishes development keys, .env.example ships the Stripe keys as "..._xxx", and the shared
@@ -1027,6 +1032,12 @@ class Settings(BaseSettings):
 {%- endif %}
     LOG_PROVIDER_WRITE_TO_DISK: bool = False
 {%- endif %}
+{%- if enable_teams and use_postgresql %}
+
+    # Keelstone: days a finished event of the transactional outbox is kept (app/services/outbox.py).
+    # A privacy parameter: events name e-mail addresses. Pending events are kept until finished.
+    OUTBOX_RETENTION_DAYS: int = Field(default=7, ge=1, le=365)
+{%- endif %}
 
 {%- if enable_cors %}
 
@@ -1136,6 +1147,15 @@ class Settings(BaseSettings):
             raise ValueError(f"{', '.join(weak)} {WEAK_SECRET_RULE} in {self.ENVIRONMENT} (openssl rand -hex 32)")
         if self.DEBUG:
             raise ValueError(f"DEBUG must be false in {self.ENVIRONMENT}")
+{%- if enable_email %}
+        if self.EMAIL_PROVIDER not in EMAIL_DELIVERY_PROVIDERS:
+            # The log provider delivers nothing and writes the text of each e-mail, links
+            # included, to the logs.
+            raise ValueError(
+                f"EMAIL_PROVIDER must be one of {', '.join(sorted(EMAIL_DELIVERY_PROVIDERS))} in "
+                f"{self.ENVIRONMENT}: {self.EMAIL_PROVIDER!r} selects the development log provider"
+            )
+{%- endif %}
         lifetime = getattr(self, "ACCESS_TOKEN_EXPIRE_MINUTES", None)
         if lifetime is not None and lifetime > MAX_DEPLOYED_ACCESS_TOKEN_MINUTES:
             raise ValueError(

@@ -17,6 +17,10 @@ class EmailMessage(BaseModel):
     reply_to: str | None = None
     tags: list[str] = []
     metadata: dict = {}
+    # Keelstone: the id of the outbox event that sends this message, the same at every attempt:
+    # the provider's idempotency key (Resend) or the Message-ID (SMTP), so a message sent again
+    # after a crash can be recognised as the same message.
+    delivery_id: str | None = None
 
 
 class SendResult(BaseModel):

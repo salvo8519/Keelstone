@@ -482,3 +482,24 @@ def test_database_passwords_are_printable_ascii_without_surrounding_spaces(name:
 def test_the_application_login_differs_from_the_owner() -> None:
     with pytest.raises(ValidationError, match="POSTGRES_APP_USER must differ from POSTGRES_USER"):
         _production(POSTGRES_APP_USER=Settings.model_fields["POSTGRES_USER"].default)
+
+
+# --- E-mail delivery and the outbox (Keelstone, issue #14) ----------------------------------
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+@pytest.mark.parametrize("provider", ["log", "console", ""])
+def test_deployed_environments_refuse_the_log_email_provider(environment: str, provider: str) -> None:
+    """The log provider delivers nothing and writes each e-mail's text, links included, to the logs."""
+    with pytest.raises(ValidationError, match="EMAIL_PROVIDER must be one of"):
+        _production(environment, EMAIL_PROVIDER=provider)
+
+
+def test_development_may_use_the_log_email_provider() -> None:
+    assert Settings(_env_file=None, ENVIRONMENT="local", EMAIL_PROVIDER="log").EMAIL_PROVIDER == "log"  # type: ignore[call-arg]
+
+
+def test_the_outbox_retention_is_a_bounded_setting() -> None:
+    assert Settings.model_fields["OUTBOX_RETENTION_DAYS"].default == 7
+    with pytest.raises(ValidationError, match="OUTBOX_RETENTION_DAYS"):
+        _production(OUTBOX_RETENTION_DAYS=0)

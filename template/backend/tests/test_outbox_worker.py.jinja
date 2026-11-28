@@ -1,0 +1,120 @@
+{%- if enable_teams and use_postgresql and (use_celery or use_taskiq or use_arq) %}
+"""The task backend runs the outbox: on a schedule, and when a request asks (Keelstone).
+
+Without the scheduled drain, an event whose delivery request was lost (the process stopped,
+the broker was down) would never be sent. Checked without a broker.
+"""
+
+import logging
+from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import uuid4
+
+import pytest
+
+from app.services import outbox
+from app.worker.tasks import outbox_tasks
+from app.worker.tasks.outbox_tasks import drain_outbox_task, prune_outbox_task
+
+pytestmark = pytest.mark.anyio
+IDS = [str(uuid4()), str(uuid4())]
+
+{%- if use_arq %}
+
+
+def test_the_arq_worker_runs_and_schedules_the_outbox_tasks() -> None:
+    from app.worker.arq_app import WorkerSettings
+
+    assert {drain_outbox_task, prune_outbox_task} <= set(WorkerSettings.functions)
+    jobs = {job.coroutine: job for job in WorkerSettings.cron_jobs}
+    drain = jobs[drain_outbox_task]
+    assert (drain.month, drain.day, drain.weekday, drain.hour, drain.minute, drain.second) == (
+        None,
+        None,
+        None,
+        None,
+        None,
+        0,
+    ), "every minute"
+    prune = jobs[prune_outbox_task]
+    assert prune.hour is not None and prune.minute is not None, "once a day"
+
+
+def test_a_drain_ends_before_the_arq_job_timeout() -> None:
+    from app.worker.arq_app import WorkerSettings
+
+    assert outbox.DRAIN_TIME_BUDGET.total_seconds() < WorkerSettings.job_timeout
+
+
+async def test_a_request_queues_a_drain_of_its_events_on_arq() -> None:
+    pool = MagicMock(enqueue_job=AsyncMock())
+    with patch("app.worker.arq_pool.get_arq_pool", new=AsyncMock(return_value=pool)):
+        await outbox_tasks.enqueue_drain(IDS)
+
+    pool.enqueue_job.assert_awaited_once_with("drain_outbox_task", IDS)
+{%- elif use_celery %}
+
+
+def test_celery_beat_schedules_the_outbox_tasks() -> None:
+    from celery.schedules import crontab
+
+    from app.worker.celery_app import celery_app
+
+    schedule = {entry["task"]: entry["schedule"] for entry in celery_app.conf.beat_schedule.values()}
+    assert schedule[drain_outbox_task.name] == 60.0, "every minute"
+    assert isinstance(schedule[prune_outbox_task.name], crontab), "once a day"
+
+
+async def test_a_request_queues_a_drain_of_its_events_on_celery() -> None:
+    """With a bounded publish retry policy: the publishing thread cannot hang on the broker."""
+    with patch.object(drain_outbox_task, "apply_async") as apply_async:
+        await outbox_tasks.enqueue_drain(IDS)
+
+    apply_async.assert_called_once()
+    options = apply_async.call_args.kwargs
+    assert options["args"] == [IDS] and options["retry"] is True
+    policy = options["retry_policy"]
+    assert policy["max_retries"] <= 3 and policy["interval_max"] <= 1
+{%- elif use_taskiq %}
+
+
+async def test_the_taskiq_scheduler_schedules_the_outbox_tasks() -> None:
+    from taskiq.schedule_sources import LabelScheduleSource
+
+    from app.worker.taskiq_worker import broker
+
+    source = LabelScheduleSource(broker)
+    await source.startup()
+    crons = {schedule.task_name.rsplit(":", 1)[-1]: schedule.cron for schedule in await source.get_schedules()}
+    assert crons["scheduled_outbox_drain"] == "* * * * *", "every minute"
+    assert crons["scheduled_outbox_prune"].split()[2:] == ["*", "*", "*"], "once a day"
+    assert {
+        "app.worker.tasks.outbox_tasks:drain_outbox_task",
+        "app.worker.tasks.outbox_tasks:prune_outbox_task",
+    } <= set(broker.get_all_tasks())
+
+
+async def test_a_request_queues_a_drain_of_its_events_on_taskiq() -> None:
+    with patch.object(drain_outbox_task, "kiq", new=AsyncMock()) as kiq:
+        await outbox_tasks.enqueue_drain(IDS)
+
+    kiq.assert_awaited_once_with(IDS)
+{%- endif %}
+
+
+async def test_the_drain_task_delivers_the_events_it_was_given() -> None:
+    with patch.object(outbox, "drain", new=AsyncMock(return_value=outbox.DrainReport(delivered=2))) as drain:
+        report = await outbox_tasks._drain(IDS)
+
+    assert report["delivered"] == 2
+    assert [str(event_id) for event_id in drain.await_args.kwargs["ids"]] == IDS
+
+
+async def test_a_delivery_request_never_fails_the_request(caplog: pytest.LogCaptureFixture) -> None:
+    with (
+        patch.object(outbox_tasks, "enqueue_drain", new=AsyncMock(side_effect=ConnectionError("broker down"))),
+        caplog.at_level(logging.WARNING, logger=outbox.__name__),
+    ):
+        await outbox.request_delivery([uuid4()])
+
+    assert "outbox_delivery_request_failed" in caplog.messages
+{%- endif %}

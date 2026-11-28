@@ -1,0 +1,901 @@
+{%- if enable_email and enable_teams and use_postgresql %}
+"""The transactional outbox delivers what was committed, once, and nothing else (Keelstone).
+
+Account e-mails are events written with the change that causes them (``app/services/outbox.py``,
+``app/services/account_emails.py``). These tests run against a real database: the requests
+under row level security, the drain as the workers run it.
+
+``stopped`` stands for a process that stops right after its commit, or a broker that cannot be
+reached: the request for delivery that follows the commit is lost, and only a drain of the
+worker delivers.
+"""
+
+import asyncio
+import json
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import timedelta
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import parse_qs, urlparse
+from uuid import UUID
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import get_redis
+from app.core.config import settings
+from app.core.security import create_email_change_token, get_password_hash, issue_session_tokens
+from app.db.models.user import User
+from app.db.tenancy import Principal
+from app.main import app
+from app.repositories import user_repo
+from app.services import account_emails, outbox
+from app.services.email.providers.base import SendResult
+from app.services.organization import OrganizationService
+from app.services.user import UserService
+from tests.fakes import MemoryRedis
+from tests.postgres import SegregatedDatabase, acting_as, require_postgres, segregated_database, serving
+
+pytestmark = pytest.mark.anyio
+
+API = settings.API_V1_STR
+PASSWORD = "-".join(("outbox", "pass", "1"))
+MAILS = (
+    "send_email_change",
+    "send_email_change_requested",
+    "send_email_changed",
+    "send_account_exists",
+    "send_welcome",
+    "send_password_reset",
+    "send_magic_link",
+)
+
+
+def _accepted() -> SendResult:
+    return SendResult(provider_message_id="test", accepted=True)
+
+
+@pytest.fixture
+async def database() -> AsyncIterator[SegregatedDatabase]:
+    await require_postgres("transactional outbox")
+    async with segregated_database() as database:
+        yield database
+
+
+@pytest.fixture
+def mailbox() -> AsyncIterator[MagicMock]:
+    """Every e-mail the outbox sends, accepted by the provider and recorded."""
+    email = MagicMock()
+    for method in MAILS:
+        setattr(email, method, AsyncMock(return_value=_accepted()))
+    with patch("app.services.account_emails.get_email_service", return_value=email):
+        yield email
+
+
+@pytest.fixture
+def stopped(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    """The request for delivery after the commit is lost (the process stopped, no broker)."""
+    lost = AsyncMock()
+    monkeypatch.setattr(outbox, "request_delivery", lost)
+    return lost
+
+
+@pytest.fixture
+async def client(database: SegregatedDatabase, mailbox: MagicMock) -> AsyncIterator[AsyncClient]:
+    redis = MemoryRedis()
+    app.dependency_overrides[get_redis] = lambda: redis
+    with serving(app, database):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+            yield ac
+    app.dependency_overrides.clear()
+
+
+async def _user(database: SegregatedDatabase, email: str, **fields: Any) -> User:
+    fields.setdefault("hashed_password", get_password_hash(PASSWORD))
+    async with database.system() as db:
+        user = await user_repo.create(db, email=email, **fields)
+        await OrganizationService(db).create_personal_org(user.id, email)
+        await db.commit()
+        return user
+
+
+def _bearer(user: User) -> dict[str, str]:
+    return {"Authorization": f"Bearer {issue_session_tokens(user)[0]}"}
+
+
+def _sent_to(mailbox: MagicMock, address: str) -> list[str]:
+    return [
+        method
+        for method in MAILS
+        for call in getattr(mailbox, method).await_args_list
+        if call.kwargs["to"] == address
+    ]
+
+
+def _link_token(url: str) -> str:
+    return parse_qs(urlparse(url).fragment)["token"][0]
+
+
+async def _rows(database: SegregatedDatabase) -> list[dict[str, Any]]:
+    async with database.system() as db:
+        result = await db.execute(
+            text(
+                "SELECT id, kind, payload::text AS payload, idempotency_key, attempts, sent_at, finished_at,"
+                " next_attempt_at, last_error, EXTRACT(EPOCH FROM next_attempt_at - now()) AS due_in"
+                " FROM outbox_events ORDER BY created_at, kind"
+            )
+        )
+        return [dict(row._mapping) for row in result]
+
+
+async def _sql(database: SegregatedDatabase, statement: str, **values: Any) -> None:
+    async with database.system() as db:
+        await db.execute(text(statement), values)
+        await db.commit()
+
+
+async def _make_due(database: SegregatedDatabase) -> None:
+    await _sql(database, "UPDATE outbox_events SET next_attempt_at = now() - interval '1 second' WHERE sent_at IS NULL")
+
+
+async def _welcome(database: SegregatedDatabase, user: User) -> UUID:
+    async with database.system() as db:
+        event_id = await account_emails.welcome(db, user)
+        await db.commit()
+    assert event_id is not None
+    return event_id
+
+
+async def _confirm(database: SegregatedDatabase, user_id: UUID, new_email: str) -> None:
+    """Confirm a change of address as the confirmation route does, in a system session."""
+    async with database.system() as db:
+        user = await user_repo.get_by_id(db, user_id)
+        await UserService(db).confirm_email_change(create_email_change_token(user, new_email))
+        await db.commit()
+
+
+# --- Committed changes are delivered, rolled back ones are not -----------------------------
+
+
+async def test_a_confirmed_change_is_announced_even_if_the_process_stops_after_the_commit(
+    client, database, mailbox, stopped
+) -> None:
+    ada = await _user(database, "ada@example.com")
+    requested = await client.post(
+        f"{API}/users/me/email",
+        json={"current_password": PASSWORD, "email": "ada@new.example"},
+        headers=_bearer(ada),
+    )
+    assert requested.status_code == 202, requested.text
+    assert mailbox.mock_calls == [], "the request for delivery was lost: nothing was sent"
+
+    await outbox.drain(database.system)
+
+    assert _sent_to(mailbox, "ada@example.com") == ["send_email_change_requested"]
+    assert _sent_to(mailbox, "ada@new.example") == ["send_email_change"]
+    token = _link_token(mailbox.send_email_change.await_args.kwargs["confirm_url"])
+    confirmed = await client.post(f"{API}/auth/email/confirm", json={"token": token})
+    assert confirmed.status_code == 200, confirmed.text
+    mailbox.send_email_changed.assert_not_awaited()
+
+    await outbox.drain(database.system)
+
+    notice = mailbox.send_email_changed.await_args.kwargs
+    assert (notice["to"], notice["new_email"]) == ("ada@example.com", "ada@new.example")
+    assert stopped.await_count == 2, "each request asked for the delivery of its events"
+
+
+async def test_a_rolled_back_change_announces_nothing(database, mailbox) -> None:
+    ada = await _user(database, "ada@example.com")
+    token = create_email_change_token(ada, "ada@new.example")
+
+    async with database.system() as db:
+        await UserService(db).confirm_email_change(token)
+        await db.rollback()
+    await outbox.drain(database.system)
+
+    assert mailbox.mock_calls == []
+    assert await _rows(database) == []
+    # The same change, committed, is announced: the rollback is what kept the notice back.
+    await _confirm(database, ada.id, "ada@new.example")
+    await outbox.drain(database.system)
+    assert _sent_to(mailbox, "ada@example.com") == ["send_email_changed"]
+
+
+async def test_two_changes_confirmed_before_a_drain_send_two_notices(database, mailbox) -> None:
+    """Each confirmed change tells the address it replaced; the second is not taken for the first."""
+    ada = await _user(database, "ada@example.com")
+    await _confirm(database, ada.id, "ada@b.example")
+    await _confirm(database, ada.id, "ada@c.example")
+
+    await outbox.drain(database.system)
+
+    notices = sorted(
+        (call.kwargs["to"], call.kwargs["new_email"]) for call in mailbox.send_email_changed.await_args_list
+    )
+    assert notices == [("ada@b.example", "ada@c.example"), ("ada@example.com", "ada@b.example")]
+
+
+async def test_the_api_asks_the_worker_and_never_sends(client, database, mailbox) -> None:
+    """The request queues a drain of its events on the broker; the provider is not called."""
+    ada = await _user(database, "ada@example.com")
+    with patch("app.worker.tasks.outbox_tasks.enqueue_drain", new=AsyncMock()) as queued:
+        answer = await client.post(f"{API}/auth/magic-link/request", json={"email": ada.email})
+
+    assert answer.status_code == 200, answer.text
+    assert mailbox.mock_calls == []
+    [row] = await _rows(database)
+    queued.assert_awaited_once_with([str(row["id"])])
+
+
+async def test_a_broker_that_cannot_take_the_job_leaves_the_event_to_the_schedule(
+    client, database, mailbox, caplog
+) -> None:
+    ada = await _user(database, "ada@example.com")
+    with (
+        patch("app.worker.tasks.outbox_tasks.enqueue_drain", new=AsyncMock(side_effect=ConnectionError("broker down"))),
+        caplog.at_level(logging.WARNING, logger=outbox.__name__),
+    ):
+        answer = await client.post(f"{API}/auth/magic-link/request", json={"email": ada.email})
+
+    assert answer.status_code == 200, answer.text
+    assert "outbox_delivery_request_failed" in caplog.messages
+    assert (await outbox.drain(database.system)).delivered == 1
+
+
+# --- Once, after a restart and with concurrent drainers ------------------------------------
+
+
+async def test_a_sent_event_is_not_sent_again_after_a_worker_restart(database, mailbox) -> None:
+    ada = await _user(database, "ada@example.com")
+    event_id = await _welcome(database, ada)
+
+    first = await outbox.drain(database.system)
+    restarted = await outbox.drain(database.system)
+
+    assert (first.delivered, restarted.delivered) == (1, 0)
+    assert mailbox.send_welcome.await_count == 1
+    assert mailbox.send_welcome.await_args.kwargs["delivery_id"] == str(event_id)
+    [row] = await _rows(database)
+    assert row["sent_at"] is not None and row["attempts"] == 1
+
+
+async def test_an_event_written_twice_with_its_key_is_stored_once(database, mailbox) -> None:
+    ada = await _user(database, "ada@example.com")
+    await _welcome(database, ada)
+    async with database.system() as db:
+        assert await account_emails.welcome(db, ada) is None
+        await db.commit()
+
+    await outbox.drain(database.system)
+
+    assert len(await _rows(database)) == 1
+    assert mailbox.send_welcome.await_count == 1
+
+
+async def test_two_drainers_deliver_each_event_once(database, mailbox) -> None:
+    users = [await _user(database, f"user{n}@example.com") for n in range(6)]
+    for user in users:
+        await _welcome(database, user)
+
+    async def slow_send(**kwargs: Any) -> SendResult:
+        await asyncio.sleep(0.05)  # both drainers are at work at the same time
+        return _accepted()
+
+    mailbox.send_welcome.side_effect = slow_send
+
+    reports = await asyncio.gather(outbox.drain(database.system), outbox.drain(database.system))
+
+    assert sorted(call.kwargs["to"] for call in mailbox.send_welcome.await_args_list) == sorted(
+        user.email for user in users
+    )
+    assert sum(report.delivered for report in reports) == len(users)
+
+
+async def test_a_drainer_passes_over_an_event_being_claimed_instead_of_waiting(database, mailbox) -> None:
+    """SKIP LOCKED: a row locked by another drainer's claim does not stop this one."""
+    held, free = [await _user(database, f"{name}@example.com") for name in ("held", "free")]
+    held_id = await _welcome(database, held)
+    await _sql(database, "UPDATE outbox_events SET next_attempt_at = now() - interval '1 minute'")
+    await _welcome(database, free)
+
+    async with database.system() as other:
+        await other.execute(text("SELECT 1 FROM outbox_events WHERE id = :id FOR UPDATE"), {"id": held_id})
+        report = await asyncio.wait_for(outbox.drain(database.system), timeout=5)
+        await other.rollback()
+
+    assert report.delivered == 1
+    assert [call.kwargs["to"] for call in mailbox.send_welcome.await_args_list] == ["free@example.com"]
+
+
+async def test_a_drain_for_given_events_delivers_only_those(database, mailbox) -> None:
+    first, second = [await _user(database, f"{name}@example.com") for name in ("first", "second")]
+    await _welcome(database, first)
+    wanted = await _welcome(database, second)
+
+    report = await outbox.drain(database.system, ids=[wanted])
+
+    assert report.delivered == 1
+    assert [call.kwargs["to"] for call in mailbox.send_welcome.await_args_list] == ["second@example.com"]
+
+
+async def test_a_drain_stops_claiming_when_its_time_budget_is_spent(database, mailbox) -> None:
+    """A drain must end before the job timeout of its backend: past its budget (minus the time of
+    one handler) it claims nothing more, and the next run continues."""
+    ada = await _user(database, "ada@example.com")
+    await _welcome(database, ada)
+
+    spent = await outbox.drain(database.system, budget=outbox.HANDLER_TIMEOUT)
+    fresh = await outbox.drain(database.system)
+
+    assert (spent.delivered, fresh.delivered) == (0, 1)
+
+
+# --- Leases: a handler that fails outside its own code does not stop the outbox (A1) -------
+
+
+@asynccontextmanager
+async def _extra_kind(name: str, prepare: Any) -> AsyncIterator[None]:
+    kinds = {**outbox.event_kinds(), name: outbox.EventKind(prepare)}
+    with patch.object(outbox, "event_kinds", return_value=kinds):
+        yield
+
+
+async def _enqueue(database: SegregatedDatabase, kind: str) -> UUID:
+    async with database.system() as db:
+        event_id = await outbox.enqueue(db, kind, {})
+        await db.commit()
+    assert event_id is not None
+    return event_id
+
+
+async def test_a_handler_stuck_in_the_database_does_not_stop_the_events_behind_it(
+    database, mailbox, monkeypatch
+) -> None:
+    async def stuck(db: AsyncSession, delivery: outbox.Delivery) -> outbox.Send:
+        await db.execute(text("SELECT pg_sleep(5)"))
+        raise AssertionError("not reached")
+
+    ada = await _user(database, "ada@example.com")
+    monkeypatch.setattr(outbox, "HANDLER_TIMEOUT", timedelta(seconds=0.5))
+    async with _extra_kind("test.stuck", stuck):
+        stuck_id = await _enqueue(database, "test.stuck")
+        await _confirm(database, ada.id, "ada@new.example")  # written after: drained second
+
+        report = await outbox.drain(database.system)
+
+    assert report.retried == 1 and report.delivered == 1
+    assert _sent_to(mailbox, "ada@example.com") == ["send_email_changed"]
+    row = next(row for row in await _rows(database) if row["id"] == stuck_id)
+    assert row["attempts"] == 1 and row["last_error"].startswith("TimeoutError")
+    assert 20 < row["due_in"] <= 30
+
+
+async def test_a_handler_that_raises_cancellation_is_a_failed_attempt(database, mailbox) -> None:
+    async def cancelled(db: AsyncSession, delivery: outbox.Delivery) -> outbox.Send:
+        raise asyncio.CancelledError
+
+    ada = await _user(database, "ada@example.com")
+    async with _extra_kind("test.cancelled", cancelled):
+        await _enqueue(database, "test.cancelled")
+        await _welcome(database, ada)
+
+        report = await outbox.drain(database.system)
+
+    assert (report.retried, report.delivered) == (1, 1)
+
+
+async def test_a_drain_cancelled_during_an_attempt_keeps_the_attempt_counted(database, mailbox) -> None:
+    """A job timeout or a shutdown: the outcome cannot be written, the lease brings the event back."""
+    started = asyncio.Event()
+
+    async def slow(db: AsyncSession, delivery: outbox.Delivery) -> outbox.Send:
+        async def send() -> None:
+            started.set()
+            await asyncio.sleep(10)
+
+        return send
+
+    async with _extra_kind("test.slow", slow):
+        event_id = await _enqueue(database, "test.slow")
+        drain = asyncio.create_task(outbox.drain(database.system))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        drain.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await drain
+
+    [row] = await _rows(database)
+    assert row["id"] == event_id and row["attempts"] == 1 and row["sent_at"] is None
+    lease = outbox.LEASE.total_seconds()
+    assert lease - 10 < row["due_in"] <= lease
+
+
+async def test_an_outcome_is_not_recorded_over_a_later_attempt(database, mailbox) -> None:
+    """The attempt number fences the outcome: a drainer whose lease ended writes nothing."""
+    ada = await _user(database, "ada@example.com")
+    event_id = await _welcome(database, ada)
+
+    async def overtaken(**kwargs: Any) -> SendResult:
+        await _sql(database, "UPDATE outbox_events SET attempts = attempts + 1 WHERE id = :id", id=event_id)
+        return _accepted()
+
+    mailbox.send_welcome.side_effect = overtaken
+    await outbox.drain(database.system)
+
+    [row] = await _rows(database)
+    assert row["sent_at"] is None and row["attempts"] == 2
+
+
+# --- No usable token at rest, and the same work for every address ---------------------------
+
+
+async def test_rows_carry_no_link_or_token_and_links_are_made_when_sent(
+    client, database, mailbox, stopped
+) -> None:
+    ada = await _user(database, "ada@example.com")
+    await client.post(f"{API}/auth/password-reset/request", json={"email": "ada@example.com"})
+    await client.post(f"{API}/auth/magic-link/request", json={"email": "ada@example.com"})
+    await client.post(
+        f"{API}/users/me/email",
+        json={"current_password": PASSWORD, "email": "ada@new.example"},
+        headers=_bearer(ada),
+    )
+
+    rows = await _rows(database)
+    assert {row["kind"] for row in rows} == {
+        "account_email.password_reset",
+        "account_email.magic_link",
+        "account_email.email_change",
+        "account_email.email_change_requested",
+    }
+    for row in rows:
+        stored = row["payload"] + row["idempotency_key"]
+        assert "token" not in stored and "eyJ" not in stored, row["kind"]
+        assert settings.FRONTEND_URL not in stored and "#" not in stored, row["kind"]
+        assert set(json.loads(row["payload"])) <= {
+            "user_id",
+            "to",
+            "name",
+            "language",
+            "current",
+            "ver",
+            "mle",
+            "new_email",
+        }
+
+    await outbox.drain(database.system)
+
+    reset = _link_token(mailbox.send_password_reset.await_args.kwargs["reset_url"])
+    answer = await client.post(
+        f"{API}/auth/password-reset/confirm", json={"token": reset, "new_password": "-".join(("new", "pass", "9"))}
+    )
+    assert answer.status_code == 200, answer.text
+
+
+@pytest.mark.parametrize("route", ["/auth/password-reset/request", "/auth/magic-link/request"])
+async def test_a_link_request_does_the_same_work_for_an_unknown_address(
+    client, database, mailbox, stopped, route
+) -> None:
+    """Both requests write one event (the timing does not tell the addresses apart); the one of
+    an unknown address is discarded by the worker, and the address it named is erased."""
+    await _user(database, "ada@example.com")
+    for address in ("ada@example.com", "nobody@example.com"):
+        answer = await client.post(f"{API}{route}", json={"email": address})
+        assert answer.status_code == 200, answer.text
+    assert len(await _rows(database)) == 2
+
+    report = await outbox.drain(database.system)
+
+    assert (report.delivered, report.discarded) == (1, 1)
+    sent = [call.kwargs["to"] for method in MAILS for call in getattr(mailbox, method).await_args_list]
+    assert sent == ["ada@example.com"]
+    discarded = next(row for row in await _rows(database) if row["sent_at"] is None)
+    assert discarded["payload"] == "{}" and "nobody" not in (discarded["last_error"] or "")
+
+
+async def test_a_link_whose_address_changed_before_sending_is_discarded(
+    client, database, mailbox, stopped
+) -> None:
+    ada = await _user(database, "ada@example.com")
+    await client.post(f"{API}/auth/password-reset/request", json={"email": "ada@example.com"})
+    await _sql(database, "UPDATE users SET email = 'ada@other.example' WHERE id = :id", id=ada.id)
+
+    report = await outbox.drain(database.system)
+
+    assert report.discarded == 1
+    mailbox.send_password_reset.assert_not_awaited()
+    [row] = await _rows(database)
+    assert row["sent_at"] is None and row["next_attempt_at"] is None
+    assert row["last_error"].startswith("discarded")
+
+
+async def test_a_sign_in_link_asked_before_another_was_used_is_discarded(
+    client, database, mailbox, stopped
+) -> None:
+    ada = await _user(database, "ada@example.com")
+    await client.post(f"{API}/auth/magic-link/request", json={"email": ada.email})
+    await _sql(database, "UPDATE users SET magic_link_epoch = magic_link_epoch + 1 WHERE id = :id", id=ada.id)
+
+    report = await outbox.drain(database.system)
+
+    assert report.discarded == 1
+    mailbox.send_magic_link.assert_not_awaited()
+
+
+async def test_a_sign_out_everywhere_voids_the_pending_link_but_not_the_notice(
+    client, database, mailbox, stopped
+) -> None:
+    ada = await _user(database, "ada@example.com")
+    await client.post(
+        f"{API}/users/me/email",
+        json={"current_password": PASSWORD, "email": "ada@new.example"},
+        headers=_bearer(ada),
+    )
+    assert (await client.post(f"{API}/auth/logout-all", headers=_bearer(ada))).status_code == 204
+
+    await outbox.drain(database.system)
+
+    mailbox.send_email_change.assert_not_awaited()
+    assert _sent_to(mailbox, "ada@example.com") == ["send_email_change_requested"]
+
+
+async def test_a_reset_link_asked_before_a_password_change_is_discarded(client, database, mailbox, stopped) -> None:
+    ada = await _user(database, "ada@example.com")
+    await client.post(f"{API}/auth/password-reset/request", json={"email": ada.email})
+    await _sql(database, "UPDATE users SET token_epoch = token_epoch + 1 WHERE id = :id", id=ada.id)
+
+    report = await outbox.drain(database.system)
+
+    assert report.discarded == 1
+    mailbox.send_password_reset.assert_not_awaited()
+
+
+def _clock(monkeypatch: pytest.MonkeyPatch, shift: timedelta) -> None:
+    """The clock of the worker (the token functions and the handlers) moved by ``shift``; the
+    database keeps its own."""
+    from datetime import datetime as real
+
+    from app.core import security
+
+    class Shifted(real):
+        @classmethod
+        def now(cls, tz: Any = None) -> Any:
+            return real.now(tz) + shift
+
+    monkeypatch.setattr(security, "datetime", Shifted)
+    monkeypatch.setattr(account_emails, "datetime", Shifted)
+
+
+async def test_every_attempt_sends_the_same_link_whatever_the_worker_clock(
+    client, database, mailbox, stopped, monkeypatch
+) -> None:
+    """The expiry is fixed at the first attempt by the database's clock and passed as an absolute
+    time, so a provider keyed on the event id (Resend) sees the same body when an accepted
+    message is sent again by a worker with another clock, or after slow queries."""
+    ada = await _user(database, "ada@example.com")
+    await client.post(f"{API}/auth/password-reset/request", json={"email": ada.email})
+    mailbox.send_password_reset.side_effect = [RuntimeError("timeout after acceptance"), _accepted()]
+
+    await outbox.drain(database.system)
+    _clock(monkeypatch, timedelta(minutes=10))
+    await _make_due(database)
+    await outbox.drain(database.system)
+
+    first, second = (call.kwargs["reset_url"] for call in mailbox.send_password_reset.await_args_list)
+    assert first == second
+
+
+@pytest.mark.parametrize("shift", [timedelta(), timedelta(hours=-3)])
+async def test_a_link_whose_lifetime_ran_out_during_the_retries_is_discarded(
+    client, database, mailbox, stopped, monkeypatch, shift
+) -> None:
+    """Judged by the database's clock: a worker whose clock is late does not send it."""
+    ada = await _user(database, "ada@example.com")
+    await client.post(f"{API}/auth/magic-link/request", json={"email": ada.email})
+    await _sql(database, "UPDATE outbox_events SET first_attempt_at = now() - interval '2 hours'")
+    _clock(monkeypatch, shift)
+
+    report = await outbox.drain(database.system)
+
+    assert report.discarded == 1
+    mailbox.send_magic_link.assert_not_awaited()
+
+
+# With 5.5 minutes left at the claim, the link would have less than five when the attempt may
+# end (claim plus the handler timeout): it is not sent.
+@pytest.mark.parametrize(
+    ("left", "sent"),
+    [(timedelta(minutes=3), False), (timedelta(minutes=5, seconds=30), False), (timedelta(minutes=7), True)],
+)
+async def test_a_link_is_sent_only_with_enough_lifetime_left(client, database, mailbox, stopped, left, sent) -> None:
+    from app.core.security import MAGIC_LINK_TTL
+
+    ada = await _user(database, "ada@example.com")
+    await client.post(f"{API}/auth/magic-link/request", json={"email": ada.email})
+    used = MAGIC_LINK_TTL - left
+    await _sql(
+        database,
+        "UPDATE outbox_events SET first_attempt_at = now() - make_interval(secs => :used)",
+        used=used.total_seconds(),
+    )
+
+    report = await outbox.drain(database.system)
+
+    assert account_emails.MIN_LINK_LIFETIME == timedelta(minutes=5)
+    assert (report.delivered, report.discarded) == ((1, 0) if sent else (0, 1))
+
+
+async def test_what_a_handler_wrote_before_discarding_is_undone(database, mailbox) -> None:
+    """The prepare session is rolled back on a discard, even with a session that commits on exit."""
+    from app.db.session import _managed_session
+
+    ada = await _user(database, "ada@example.com")
+
+    async def writes_then_discards(db: AsyncSession, delivery: outbox.Delivery) -> outbox.Send:
+        await db.execute(text("UPDATE users SET full_name = 'partial' WHERE id = :id"), {"id": ada.id})
+        raise outbox.Discard("changed its mind")
+
+    async with _extra_kind("test.partial", writes_then_discards):
+        await _enqueue(database, "test.partial")
+        report = await outbox.drain(lambda: _managed_session(database.system))
+
+    assert report.discarded == 1
+    async with database.system() as db:
+        assert (await user_repo.get_by_id(db, ada.id)).full_name is None
+
+
+@pytest.mark.parametrize("path", ["worker", "system_session"])
+async def test_a_discard_is_not_logged_as_a_database_error(
+    client, database, mailbox, stopped, monkeypatch, caplog, path
+) -> None:
+    """Anyone can cause discards (a link asked for an unknown address): they must not reach the
+    error path of the session, which logs an ERROR with a traceback."""
+    from sqlalchemy.ext import asyncio as sqlalchemy_asyncio
+
+    from app.db import session as db_session
+    from app.worker.tasks import outbox_tasks
+
+    await client.post(f"{API}/auth/password-reset/request", json={"email": "nobody@example.com"})
+    create = sqlalchemy_asyncio.create_async_engine
+
+    def in_test_schema(url: Any, **options: Any) -> Any:
+        return create(url, connect_args={"server_settings": {"search_path": database.schema}}, **options)
+
+    with caplog.at_level(logging.INFO):
+        if path == "worker":
+            # The worker's own sessions (app/db/session.py), on the throwaway schema.
+            monkeypatch.setattr(db_session, "create_async_engine", in_test_schema)
+            report = await outbox_tasks._drain(None)
+            discarded = report["discarded"]
+        else:
+            discarded = (await outbox.drain(lambda: db_session._managed_session(database.system))).discarded
+
+    assert discarded == 1
+    assert "outbox_event_discarded" in caplog.messages
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+# --- Retries, backoff and logs -----------------------------------------------------------------
+
+
+def test_retries_back_off_exponentially_up_to_a_cap() -> None:
+    delays = [outbox.retry_delay(n).total_seconds() for n in range(1, 10)]
+
+    assert delays[:4] == [30, 60, 120, 240]
+    assert max(delays) == outbox.RETRY_CAP.total_seconds()
+    assert delays == sorted(delays)
+
+
+@pytest.mark.parametrize("horizon", [outbox.GIVE_UP_AFTER, outbox.NOTICE_GIVE_UP_AFTER])
+def test_the_attempts_of_a_kind_fill_its_give_up_horizon(horizon: timedelta) -> None:
+    attempts = outbox.attempts_within(horizon)
+    waits = [outbox.retry_delay(n) for n in range(1, attempts)]
+
+    assert sum(waits, timedelta()) <= horizon < sum(waits, timedelta()) + outbox.retry_delay(attempts)
+
+
+def test_security_notices_are_retried_longer_than_links() -> None:
+    kinds = outbox.event_kinds()
+    for notice in ("account_email.email_change_requested", "account_email.email_changed"):
+        assert kinds[notice].max_attempts == outbox.NOTICE_MAX_ATTEMPTS
+    for link in ("account_email.password_reset", "account_email.magic_link", "account_email.email_change"):
+        assert kinds[link].max_attempts == outbox.MAX_ATTEMPTS
+    assert outbox.NOTICE_MAX_ATTEMPTS > outbox.MAX_ATTEMPTS
+
+
+async def test_a_failed_delivery_is_retried_with_backoff(database, mailbox, caplog) -> None:
+    ada = await _user(database, "ada@example.com")
+    event_id = await _welcome(database, ada)
+    mailbox.send_welcome.side_effect = RuntimeError("mail server refused ada@example.com")
+
+    with caplog.at_level(logging.WARNING, logger=outbox.__name__):
+        failed = await outbox.drain(database.system)
+    [row] = await _rows(database)
+    assert failed.retried == 1 and row["attempts"] == 1
+    assert row["last_error"].startswith("RuntimeError")
+    assert "ada@example.com" not in row["last_error"], "the error kept on the row is redacted"
+    assert 20 < row["due_in"] <= 30
+    assert "outbox_delivery_failed" in caplog.messages
+    assert (await outbox.drain(database.system)).retried == 0, "not due before its delay"
+
+    # A message the provider refuses is a failure too, and waits twice as long.
+    mailbox.send_welcome.side_effect = None
+    mailbox.send_welcome.return_value = SendResult(provider_message_id="", accepted=False, error="refused")
+    await _make_due(database)
+    await outbox.drain(database.system)
+    [row] = await _rows(database)
+    assert row["attempts"] == 2 and 50 < row["due_in"] <= 60
+
+    mailbox.send_welcome.return_value = _accepted()
+    await _make_due(database)
+    assert (await outbox.drain(database.system)).delivered == 1
+    [row] = await _rows(database)
+    assert row["sent_at"] is not None and row["last_error"] is None
+    # Every attempt carries the same delivery id: the provider can recognise a repeat.
+    assert {call.kwargs["delivery_id"] for call in mailbox.send_welcome.await_args_list} == {str(event_id)}
+
+
+@pytest.mark.parametrize(
+    ("kind_name", "abandoned"),
+    [("account_email.welcome", True), ("account_email.email_changed", False)],
+)
+async def test_an_event_is_abandoned_after_the_last_attempt_of_its_kind(
+    database, mailbox, caplog, kind_name, abandoned
+) -> None:
+    ada = await _user(database, "ada@example.com")
+    if kind_name.endswith("welcome"):
+        await _welcome(database, ada)
+    else:
+        await _confirm(database, ada.id, "ada@new.example")
+    await _sql(database, "UPDATE outbox_events SET attempts = :n", n=outbox.MAX_ATTEMPTS - 1)
+    for method in MAILS:
+        getattr(mailbox, method).side_effect = RuntimeError("mail server unreachable")
+
+    with caplog.at_level(logging.ERROR, logger=outbox.__name__):
+        report = await outbox.drain(database.system)
+
+    [row] = await _rows(database)
+    assert row["kind"] == kind_name
+    assert report.abandoned == int(abandoned)
+    assert (row["next_attempt_at"] is None) is abandoned
+    assert ("outbox_event_abandoned" in caplog.messages) is abandoned
+
+
+async def test_an_old_pending_event_is_logged(database, mailbox, caplog) -> None:
+    ada = await _user(database, "ada@example.com")
+    await _welcome(database, ada)
+    await _sql(
+        database,
+        "UPDATE outbox_events SET created_at = now() - interval '1 hour',"
+        " next_attempt_at = now() + interval '10 minutes'",
+    )
+
+    with caplog.at_level(logging.WARNING, logger=outbox.__name__):
+        await outbox.drain(database.system)
+
+    [record] = [r for r in caplog.records if r.getMessage() == "outbox_events_delayed"]
+    assert record.count == 1 and record.oldest_age_seconds >= 3600
+
+
+# --- Retention --------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("days", [1, 7])
+async def test_pruning_counts_the_retention_from_when_an_event_finished(database, mailbox, monkeypatch, days) -> None:
+    """An event abandoned or sent today is kept for the whole retention, however old it is."""
+    monkeypatch.setattr(settings, "OUTBOX_RETENTION_DAYS", days)
+    retention = days * 86400
+    old = retention + 3600
+    async with database.system() as db:
+        for key, finished_ago, sent, pending in (
+            ("sent-long-ago", retention + 60, True, False),
+            ("sent-today", 60, True, False),
+            ("abandoned-long-ago", retention + 60, False, False),
+            ("abandoned-today", 60, False, False),
+            ("pending", None, False, True),
+        ):
+            await db.execute(
+                text(
+                    "INSERT INTO outbox_events (id, kind, payload, idempotency_key, created_at, finished_at,"
+                    " sent_at, next_attempt_at) VALUES (gen_random_uuid(), 'test', '{}', :key,"
+                    " now() - make_interval(secs => :old), now() - make_interval(secs => :finished),"
+                    " CASE WHEN :sent THEN now() - make_interval(secs => :finished) END,"
+                    " CASE WHEN :pending THEN now() + interval '1 minute' END)"
+                ),
+                {"key": key, "old": old, "finished": finished_ago, "sent": sent, "pending": pending},
+            )
+        await db.commit()
+
+    removed = await outbox.prune(database.system)
+
+    async with database.system() as db:
+        kept = set((await db.execute(text("SELECT idempotency_key FROM outbox_events"))).scalars())
+    assert kept == {"sent-today", "abandoned-today", "pending"}
+    assert removed == 2
+
+
+async def test_finishing_an_event_records_when(database, mailbox) -> None:
+    ada = await _user(database, "ada@example.com")
+    await _welcome(database, ada)
+    async with database.system() as db:
+        await account_emails.password_reset(db, None, "nobody@example.com")
+        await db.commit()
+
+    await outbox.drain(database.system)
+
+    for row in await _rows(database):
+        assert row["finished_at"] is not None, row["kind"]
+
+
+# --- Closed to the application login ---------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "SELECT count(*) FROM outbox_events",
+        "INSERT INTO outbox_events (id, kind, payload, idempotency_key)"
+        " VALUES (gen_random_uuid(), 'account_email.welcome', '{}', 'forged')",
+        "UPDATE outbox_events SET sent_at = now()",
+        "DELETE FROM outbox_events",
+    ],
+)
+async def test_the_application_login_cannot_read_or_write_the_outbox(database, statement) -> None:
+    ada = await _user(database, "ada@example.com")
+    with acting_as(Principal(user_id=ada.id)):
+        async with database.app() as db:
+            with pytest.raises(DBAPIError, match="permission denied"):
+                await db.execute(text(statement))
+
+
+async def test_a_grant_by_mistake_still_shows_the_application_login_no_event(database) -> None:
+    """Defence in depth: the closed table also has row level security without a policy."""
+    from app.db.tenancy import TENANT_ROLE
+
+    ada = await _user(database, "ada@example.com")
+    await _welcome(database, ada)
+    await _sql(database, f'GRANT SELECT ON outbox_events TO "{TENANT_ROLE}"')
+
+    with acting_as(Principal(user_id=ada.id)):
+        async with database.app() as db:
+            visible = (await db.execute(text("SELECT count(*) FROM outbox_events"))).scalar_one()
+
+    assert visible == 0
+    assert len(await _rows(database)) == 1, "the owner login still reads it"
+
+
+async def test_the_owner_of_a_closed_table_reads_it_without_being_a_superuser(database) -> None:
+    """Migrations and system sessions run as the owner login: row level security without a
+    policy does not apply to the owner of a table, superuser or not."""
+    import uuid
+
+    owner = f"outbox_owner_{uuid.uuid4().hex[:8]}"
+    ada = await _user(database, "ada@example.com")
+    await _welcome(database, ada)
+    await _sql(database, f'CREATE ROLE "{owner}" NOLOGIN NOSUPERUSER NOBYPASSRLS')
+    try:
+        await _sql(database, f'GRANT USAGE ON SCHEMA "{database.schema}" TO "{owner}"')
+        await _sql(database, f'ALTER TABLE outbox_events OWNER TO "{owner}"')
+        async with database.system() as db:
+            await db.execute(text(f'SET LOCAL ROLE "{owner}"'))
+            seen = (await db.execute(text("SELECT count(*) FROM outbox_events"))).scalar_one()
+            await db.rollback()
+        assert seen == 1
+    finally:
+        await _sql(database, "ALTER TABLE outbox_events OWNER TO CURRENT_USER")
+        await _sql(database, f'REVOKE USAGE ON SCHEMA "{database.schema}" FROM "{owner}"')
+        await _sql(database, f'DROP ROLE "{owner}"')
+
+
+async def test_events_are_not_written_in_a_request_session(database) -> None:
+    ada = await _user(database, "ada@example.com")
+    with acting_as(Principal(user_id=ada.id)):
+        async with database.app() as db:
+            with pytest.raises(RuntimeError, match="system session"):
+                await account_emails.welcome(db, ada)
+{%- endif %}

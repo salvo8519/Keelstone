@@ -31,6 +31,14 @@ celery_app.autodiscover_tasks(["app.worker.tasks"])
 
 celery_app.conf.beat_schedule = {
 {%- if enable_teams and use_postgresql %}
+    "outbox-drain": {
+        "task": "app.worker.tasks.outbox_tasks.drain_outbox_task",
+        "schedule": 60.0,
+    },
+    "outbox-prune": {
+        "task": "app.worker.tasks.outbox_tasks.prune_outbox_task",
+        "schedule": crontab(hour=4, minute=45),
+    },
     "storage-cleanup": {
         "task": "app.worker.tasks.storage_tasks.cleanup_storage_task",
         "schedule": crontab(hour=4, minute=30),

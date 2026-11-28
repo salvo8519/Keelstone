@@ -1,0 +1,121 @@
+{%- if enable_teams and use_postgresql %}
+"""Outbox event repository (Keelstone). System sessions only: the table is closed to the
+application login (``app/db/tenancy.py``)."""
+
+from collections.abc import Sequence
+from datetime import datetime, timedelta
+from typing import Any, cast
+from uuid import UUID
+
+from sqlalchemy import and_, delete, func, select, update
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.engine import CursorResult
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db.models.outbox_event import OutboxEvent
+
+_PENDING = and_(OutboxEvent.sent_at.is_(None), OutboxEvent.next_attempt_at.is_not(None))
+
+
+async def add(db: AsyncSession, *, kind: str, payload: dict[str, Any], idempotency_key: str) -> UUID | None:
+    """Store an event in the caller's transaction; None when its key is already stored."""
+    result = await db.execute(
+        insert(OutboxEvent)
+        .values(kind=kind, payload=payload, idempotency_key=idempotency_key)
+        .on_conflict_do_nothing(index_elements=[OutboxEvent.idempotency_key])
+        .returning(OutboxEvent.id)
+    )
+    return result.scalar_one_or_none()
+
+
+async def claim_next(db: AsyncSession, *, ids: Sequence[UUID] | None = None) -> OutboxEvent | None:
+    """The next due event, locked until the end of the (short) claiming transaction.
+
+    ``SKIP LOCKED``: an event another drainer is claiming is passed over, not waited for; once
+    claimed, its lease (``lease``) keeps it from being due until the attempt ends.
+    """
+    query = select(OutboxEvent).where(_PENDING, OutboxEvent.next_attempt_at <= func.now())
+    if ids is not None:
+        query = query.where(OutboxEvent.id.in_(ids))
+    query = (
+        query.order_by(OutboxEvent.next_attempt_at)
+        .limit(1)
+        .with_for_update(skip_locked=True)
+        .execution_options(populate_existing=True)
+    )
+    return (await db.execute(query)).scalar_one_or_none()
+
+
+async def lease(db: AsyncSession, event_id: UUID, *, attempt: int, lease: timedelta) -> tuple[datetime, datetime]:
+    """Count the attempt and reserve the event until the lease ends (then it is due again).
+
+    Returns the time of the event's first attempt, recorded by the first lease, and the time of
+    this claim, both by the database's clock.
+    """
+    result = await db.execute(
+        update(OutboxEvent)
+        .where(OutboxEvent.id == event_id)
+        .values(
+            attempts=attempt,
+            next_attempt_at=func.now() + lease,
+            first_attempt_at=func.coalesce(OutboxEvent.first_attempt_at, func.now()),
+        )
+        .returning(OutboxEvent.first_attempt_at, func.now())
+    )
+    first_attempt_at, claimed_at = result.one()
+    # COALESCE with now(): never NULL once leased.
+    return cast(datetime, first_attempt_at), claimed_at
+
+
+async def mark_sent(db: AsyncSession, event_id: UUID, *, attempt: int) -> bool:
+    return await _record_attempt(
+        db, event_id, attempt, sent_at=func.now(), finished_at=func.now(), next_attempt_at=None, last_error=None
+    )
+
+
+async def retry_later(db: AsyncSession, event_id: UUID, *, attempt: int, delay: timedelta, error: str) -> bool:
+    return await _record_attempt(db, event_id, attempt, next_attempt_at=func.now() + delay, last_error=error)
+
+
+async def finish_unsent(
+    db: AsyncSession, event_id: UUID, *, attempt: int, reason: str, scrub_payload: bool = False
+) -> bool:
+    """No further attempt: discarded as obsolete (its payload emptied: nothing is left to send),
+    or abandoned after the last failure (its payload kept for the investigation)."""
+    values: dict[str, Any] = {"next_attempt_at": None, "finished_at": func.now(), "last_error": reason}
+    if scrub_payload:
+        values["payload"] = {}
+    return await _record_attempt(db, event_id, attempt, **values)
+
+
+async def _record_attempt(db: AsyncSession, event_id: UUID, attempt: int, **values: Any) -> bool:
+    """Record the outcome of ``attempt``, if the event is still under that attempt's lease.
+
+    False when another drainer took the event after the lease ended (the attempt number moved
+    on) or it was finished meanwhile: the outcome of the later attempt prevails.
+    """
+    result = await db.execute(
+        update(OutboxEvent)
+        .where(OutboxEvent.id == event_id, OutboxEvent.attempts == attempt, OutboxEvent.finished_at.is_(None))
+        .values(**values)
+    )
+    return bool(cast(CursorResult[Any], result).rowcount)
+
+
+async def delayed(db: AsyncSession, *, older_than: timedelta) -> tuple[int, datetime | None]:
+    """How many pending events were written more than ``older_than`` ago, and the oldest time."""
+    row = (
+        await db.execute(
+            select(func.count(), func.min(OutboxEvent.created_at)).where(
+                _PENDING, OutboxEvent.created_at < func.now() - older_than
+            )
+        )
+    ).one()
+    return int(row[0]), row[1]
+
+
+async def prune(db: AsyncSession, *, older_than: timedelta) -> int:
+    """Delete the events that finished (sent, discarded, abandoned) more than ``older_than`` ago."""
+    result = await db.execute(delete(OutboxEvent).where(OutboxEvent.finished_at < func.now() - older_than))
+    return int(cast(CursorResult[Any], result).rowcount)
+{%- endif %}
