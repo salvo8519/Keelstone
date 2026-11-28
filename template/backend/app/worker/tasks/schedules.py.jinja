@@ -15,10 +15,25 @@ from app.worker.tasks.cleanup_tasks import cleanup_usage_events_task
 from app.worker.tasks.rag_tasks import check_scheduled_syncs
 {%- endif %}
 {%- if enable_teams and use_postgresql %}
+from app.worker.tasks.outbox_tasks import drain_outbox_task, prune_outbox_task
 from app.worker.tasks.storage_tasks import cleanup_storage_task
 {%- endif %}
 
 {%- if enable_teams and use_postgresql %}
+
+
+@broker.task(schedule=[{"cron": "* * * * *"}])
+async def scheduled_outbox_drain() -> dict:
+    """Scheduled task: deliver the due events of the transactional outbox."""
+    result = await drain_outbox_task.kiq()
+    return {"scheduled": True, "task_id": str(result.task_id)}
+
+
+@broker.task(schedule=[{"cron": "45 4 * * *"}])
+async def scheduled_outbox_prune() -> dict:
+    """Scheduled task: delete the outbox events finished longer ago than the retention."""
+    result = await prune_outbox_task.kiq()
+    return {"scheduled": True, "task_id": str(result.task_id)}
 
 
 @broker.task(schedule=[{"cron": "30 4 * * *"}])

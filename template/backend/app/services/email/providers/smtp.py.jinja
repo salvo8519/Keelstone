@@ -11,6 +11,17 @@ from app.services.email.providers.base import EmailMessage, SendResult
 logger = logging.getLogger(__name__)
 
 
+def message_id(delivery_id: str, sender: str) -> str:
+    """Keelstone: the Message-ID of a message sent for ``delivery_id``, in the sender's domain.
+
+    The same at every attempt of the same outbox event (RFC 5322 section 3.6.4), so mail
+    systems that recognise duplicates by Message-ID see a message sent again after a crash as
+    the same message.
+    """
+    domain = sender.rpartition("@")[2] or "localhost"
+    return f"<{delivery_id}@{domain}>"
+
+
 class SMTPProvider:
     def __init__(
         self,
@@ -40,6 +51,8 @@ class SMTPProvider:
             msg["Cc"] = ", ".join(message.cc)
         if message.reply_to:
             msg["Reply-To"] = message.reply_to
+        if message.delivery_id:
+            msg["Message-ID"] = message_id(message.delivery_id, message.from_email)
 
         msg.attach(MIMEText(message.text, "plain"))
         msg.attach(MIMEText(message.html, "html"))

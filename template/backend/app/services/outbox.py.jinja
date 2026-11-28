@@ -1,0 +1,340 @@
+{%- if enable_teams and use_postgresql %}
+"""Transactional outbox: events written with the change, delivered at least once (Keelstone).
+
+A side effect of a change (today the account e-mails, ``app/services/account_emails.py``) is
+written to ``outbox_events`` in the transaction of the change with :func:`enqueue`. If the
+transaction rolls back, the event is gone with it; once it commits, the event survives a crash,
+a deploy or an out-of-memory kill of the process that wrote it. The workers deliver it:
+
+* :func:`drain` runs every minute on the scheduler of the task backend (Taskiq, Celery or ARQ,
+  ``app/worker/tasks/outbox_tasks.py``), and also on demand for the events a request just
+  wrote: the request asks the worker for them after its commit (:func:`request_delivery`), so
+  a sign-in link does not wait for the next minute. The API process never calls a provider;
+* a failure is retried with exponential backoff (:func:`retry_delay`) until the give-up horizon
+  of its kind; events pending for longer than ``DELAYED_AFTER`` are logged at every run;
+* :func:`prune` deletes finished events after ``OUTBOX_RETENTION_DAYS`` (daily, on the worker).
+
+Each attempt takes a lease, in short transactions and without holding a row lock while the
+provider answers: the event is claimed (``FOR UPDATE SKIP LOCKED``, its attempt counted,
+``next_attempt_at`` moved to the end of the lease), its handler runs, and the outcome is
+recorded in a new transaction, only if the lease is still the one taken (the attempt number
+is the fence). Two drainers never deliver the same event while a lease runs; an attempt that
+is interrupted (a crash, a cancelled job) is retried when its lease ends, and counted.
+Delivery is at least once: a process that stops after the provider accepted a message and
+before recording it sends it again; the event id travels with the message (``delivery_id``)
+so that the provider or the recipient's mail system can recognise it.
+
+A kind of event has a handler in two steps. ``prepare`` reads what it needs in a session that
+is closed before sending, and raises :class:`Discard` when the event no longer applies (a link
+for an address the account no longer has); the function it returns sends, without a database
+session, and raises to be retried. Payloads carry no secret: a link is made by ``prepare``.
+
+The table is closed to the application login: events are written and read in system sessions.
+"""
+
+import asyncio
+import logging
+import time
+import uuid
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import settings
+from app.core.logging import scrub
+from app.db.session import REQUEST_SESSION, SessionFactory
+from app.repositories import outbox_event_repo
+
+logger = logging.getLogger(__name__)
+
+# Events taken by one drain at most; the next run continues.
+BATCH_SIZE = 100
+# A drain stops claiming events once this much time has passed (minus one handler's time), so
+# it ends before the job timeout of every backend (ARQ: 300 seconds).
+DRAIN_TIME_BUDGET = timedelta(minutes=4)
+# A handler that does not finish within this time fails its attempt.
+HANDLER_TIMEOUT = timedelta(seconds=60)
+# How long a claimed event is reserved for its drainer. Longer than a handler may take, so a
+# lease ends only when its drainer stopped; then the event is due again.
+LEASE = HANDLER_TIMEOUT * 3
+# Delay before the n-th retry: RETRY_BASE * 2^(n-1), at most RETRY_CAP.
+RETRY_BASE = timedelta(seconds=30)
+RETRY_CAP = timedelta(hours=1)
+# How long an event is retried before it is abandoned. A link expires within the hour after it
+# is sent, so a link e-mail is not worth retrying for days; a security notice must reach the
+# owner of an account even after a long outage of the provider.
+GIVE_UP_AFTER = timedelta(hours=8)
+NOTICE_GIVE_UP_AFTER = timedelta(days=3)
+# Pending events written longer ago than this are logged at every drain.
+DELAYED_AFTER = timedelta(minutes=15)
+# Text of an error kept on the row (redacted: provider errors may quote the recipient).
+ERROR_LENGTH = 500
+
+
+def retry_delay(attempts: int) -> timedelta:
+    """Delay before the next attempt, after ``attempts`` failed ones."""
+    # The exponent is bounded before multiplying: a long horizon reaches attempts whose raw
+    # delay would not fit in a timedelta.
+    doublings = min(max(attempts - 1, 0), 32)
+    return min(RETRY_BASE * 2**doublings, RETRY_CAP)
+
+
+def attempts_within(horizon: timedelta) -> int:
+    """How many attempts fit in ``horizon`` with the backoff above (the first one is at once)."""
+    attempts, waited = 1, timedelta()
+    while waited + retry_delay(attempts) <= horizon:
+        waited += retry_delay(attempts)
+        attempts += 1
+    return attempts
+
+
+MAX_ATTEMPTS = attempts_within(GIVE_UP_AFTER)
+NOTICE_MAX_ATTEMPTS = attempts_within(NOTICE_GIVE_UP_AFTER)
+
+
+@dataclass(frozen=True)
+class Delivery:
+    """One attempt at delivering an event, as its handler sees it."""
+
+    id: UUID
+    kind: str
+    payload: dict[str, Any]
+    attempt: int  # 1 for the first attempt
+    # When the event was first claimed, and when this attempt claimed it, by the database's
+    # clock (one clock for every worker). A message built from the first (the expiry of a link)
+    # is the same at every attempt, so a provider that keys idempotency on ``id`` sees the same
+    # body.
+    first_attempt_at: datetime
+    claimed_at: datetime
+
+
+Send = Callable[[], Awaitable[None]]
+Prepare = Callable[[AsyncSession, Delivery], Awaitable[Send]]
+
+
+@dataclass(frozen=True)
+class EventKind:
+    prepare: Prepare
+    max_attempts: int = MAX_ATTEMPTS
+
+
+class Discard(Exception):  # noqa: N818 - an outcome, not an error
+    """Raised by a handler: the event no longer applies; it is neither delivered nor retried."""
+
+
+def event_kinds() -> Mapping[str, EventKind]:
+    """Every kind of event and its handler.
+
+    Imported when called: the handler modules write their events through this module.
+    """
+{%- if enable_email %}
+    from app.services.account_emails import EVENT_KINDS as ACCOUNT_EMAILS
+
+    return {**ACCOUNT_EMAILS}
+{%- else %}
+    return {}
+{%- endif %}
+
+
+async def enqueue(
+    db: AsyncSession, kind: str, payload: dict[str, Any], *, idempotency_key: str | None = None
+) -> UUID | None:
+    """Write an event in the transaction of ``db`` (a system session).
+
+    ``idempotency_key`` names the logical event: a second event with the same key is not
+    stored (None is returned). Without one, every call is a new event.
+    """
+    if db.info.get(REQUEST_SESSION):
+        raise RuntimeError("outbox events are written in a system session, not a request session")
+    return await outbox_event_repo.add(
+        db, kind=kind, payload=payload, idempotency_key=idempotency_key or f"{kind}:{uuid.uuid4()}"
+    )
+
+
+async def request_delivery(ids: Sequence[UUID]) -> None:
+    """Ask the worker to deliver ``ids`` now; called once the transaction that wrote them committed.
+
+    Best effort, and never raises: when the broker cannot take the job, the events wait for the
+    scheduled drain (at most a minute).
+    """
+    if not ids:
+        return
+    try:
+        from app.worker.tasks.outbox_tasks import enqueue_drain  # the tasks import this module
+
+        await enqueue_drain([str(event_id) for event_id in ids])
+    except Exception:
+        logger.warning("outbox_delivery_request_failed", extra={"events": len(ids)}, exc_info=True)
+
+
+@dataclass
+class DrainReport:
+    delivered: int = 0
+    retried: int = 0
+    discarded: int = 0
+    abandoned: int = 0
+    interrupted: list[str] = field(default_factory=list)  # attempts left to their lease
+
+
+async def drain(
+    sessions: SessionFactory,
+    *,
+    ids: Sequence[UUID] | None = None,
+    limit: int = BATCH_SIZE,
+    budget: timedelta = DRAIN_TIME_BUDGET,
+) -> DrainReport:
+    """Deliver the due events (only ``ids`` when given), each under its own lease."""
+    report = DrainReport()
+    if ids is None:
+        await _log_delayed(sessions)
+    kinds = event_kinds()
+    stop_claiming = time.monotonic() + max((budget - HANDLER_TIMEOUT).total_seconds(), 0)
+    for _ in range(limit):
+        if time.monotonic() >= stop_claiming:
+            break
+        delivery = await _claim(sessions, ids)
+        if delivery is None:
+            break
+        await _attempt(sessions, delivery, kinds.get(delivery.kind), report)
+    return report
+
+
+async def _claim(sessions: SessionFactory, ids: Sequence[UUID] | None) -> Delivery | None:
+    async with sessions() as db:
+        event = await outbox_event_repo.claim_next(db, ids=ids)
+        if event is None:
+            return None
+        attempt = event.attempts + 1
+        first_attempt_at, claimed_at = await outbox_event_repo.lease(db, event.id, attempt=attempt, lease=LEASE)
+        await db.commit()
+    return Delivery(
+        id=event.id,
+        kind=event.kind,
+        payload=dict(event.payload),
+        attempt=attempt,
+        first_attempt_at=first_attempt_at,
+        claimed_at=claimed_at,
+    )
+
+
+async def _prepare(sessions: SessionFactory, kind: EventKind, delivery: Delivery) -> Send:
+    """Run ``prepare`` in a session of its own. A discard leaves the session as an outcome, not
+    as an error: the session's error path would log it with a traceback, and anyone can cause
+    discards (a reset link asked for an unknown address)."""
+    discarded: Discard | None = None
+    async with sessions() as db:
+        try:
+            send = await kind.prepare(db, delivery)
+        except Discard as reason:
+            # Whatever the handler wrote before discarding is undone, not committed on exit.
+            await db.rollback()
+            discarded = reason
+    if discarded is not None:
+        raise discarded
+    return send
+
+
+def _cancelled_from_outside(exc: BaseException) -> bool:
+    """The drain itself is being stopped (a job timeout, a shutdown), not only its handler."""
+    if isinstance(exc, KeyboardInterrupt | SystemExit):
+        return True
+    task = asyncio.current_task()
+    return isinstance(exc, asyncio.CancelledError) and task is not None and task.cancelling() > 0
+
+
+async def _attempt(
+    sessions: SessionFactory, delivery: Delivery, kind: EventKind | None, report: DrainReport
+) -> None:
+    context = {"event_id": str(delivery.id), "kind": delivery.kind, "attempt": delivery.attempt}
+    outcome: BaseException | None = None
+    try:
+        if kind is None:
+            raise LookupError(f"no handler for the event kind {delivery.kind}")
+        async with asyncio.timeout(HANDLER_TIMEOUT.total_seconds()):
+            # The session is closed before sending: no connection or lock is held meanwhile.
+            send = await _prepare(sessions, kind, delivery)
+            await send()
+    except BaseException as exc:
+        if _cancelled_from_outside(exc):
+            # Nothing more can be written now: the lease brings the event back, attempt counted.
+            report.interrupted.append(str(delivery.id))
+            raise
+        outcome = exc
+    try:
+        await _record(sessions, delivery, kind, outcome, report, context)
+    except Exception:
+        # The lease brings the event back; the batch goes on.
+        logger.exception("outbox_outcome_not_recorded", extra=context)
+
+
+async def _record(
+    sessions: SessionFactory,
+    delivery: Delivery,
+    kind: EventKind | None,
+    outcome: BaseException | None,
+    report: DrainReport,
+    context: dict[str, Any],
+) -> None:
+    async with sessions() as db:
+        if outcome is None:
+            recorded = await outbox_event_repo.mark_sent(db, delivery.id, attempt=delivery.attempt)
+            report.delivered += 1
+        elif isinstance(outcome, Discard):
+            recorded = await outbox_event_repo.finish_unsent(
+                db, delivery.id, attempt=delivery.attempt, reason=f"discarded: {outcome}", scrub_payload=True
+            )
+            report.discarded += 1
+            logger.info("outbox_event_discarded", extra={**context, "reason": str(outcome)})
+        else:
+            error = str(scrub(f"{type(outcome).__name__}: {outcome}"))[:ERROR_LENGTH]
+            if delivery.attempt >= (kind.max_attempts if kind else MAX_ATTEMPTS):
+                recorded = await outbox_event_repo.finish_unsent(
+                    db, delivery.id, attempt=delivery.attempt, reason=f"abandoned: {error}"
+                )
+                report.abandoned += 1
+                logger.error("outbox_event_abandoned", extra=context, exc_info=outcome)
+            else:
+                delay = retry_delay(delivery.attempt)
+                recorded = await outbox_event_repo.retry_later(
+                    db, delivery.id, attempt=delivery.attempt, delay=delay, error=error
+                )
+                report.retried += 1
+                logger.warning(
+                    "outbox_delivery_failed",
+                    extra={**context, "retry_in_seconds": int(delay.total_seconds())},
+                    exc_info=outcome,
+                )
+        await db.commit()
+    if not recorded:
+        logger.warning("outbox_lease_lost", extra=context)
+
+
+async def _log_delayed(sessions: SessionFactory) -> None:
+    """Log the pending events that wait too long; never stops the drain."""
+    try:
+        async with sessions() as db:
+            count, oldest = await outbox_event_repo.delayed(db, older_than=DELAYED_AFTER)
+    except Exception:
+        logger.exception("outbox_delayed_check_failed")
+        return
+    if count:
+        age = (datetime.now(UTC) - oldest).total_seconds() if oldest else 0
+        logger.warning("outbox_events_delayed", extra={"count": count, "oldest_age_seconds": int(age)})
+
+
+def retention() -> timedelta:
+    return timedelta(days=settings.OUTBOX_RETENTION_DAYS)
+
+
+async def prune(sessions: SessionFactory) -> int:
+    """Delete the events finished more than ``OUTBOX_RETENTION_DAYS`` ago; the number deleted."""
+    async with sessions() as db:
+        removed = await outbox_event_repo.prune(db, older_than=retention())
+        await db.commit()
+    logger.info("outbox_pruned", extra={"removed": removed})
+    return removed
+{%- endif %}

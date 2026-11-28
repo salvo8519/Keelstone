@@ -1,0 +1,44 @@
+{%- if enable_teams and use_postgresql %}
+"""Transactional outbox commands (Keelstone).
+
+    {{ project_slug }} cmd outbox-drain            deliver the due events now
+    {{ project_slug }} cmd outbox-drain --prune    and delete the finished ones past retention
+
+The workers do both on a schedule (app/worker/tasks/outbox_tasks.py). The command serves a
+machine without a worker (the API alone, outside make dev) and an operator who wants a backlog
+delivered now.
+"""
+
+import asyncio
+from functools import partial
+
+import click
+
+from app.commands import command, success, warning
+from app.db.session import system_session
+from app.services import outbox
+
+
+@command("outbox-drain", help="Deliver the due events of the transactional outbox")
+@click.option("--prune", is_flag=True, help="Also delete the events finished longer ago than the retention")
+def outbox_drain(prune: bool) -> None:
+    """Deliver every due event, in batches, until none is due."""
+    totals = asyncio.run(_drain(prune))
+    summary = ", ".join(f"{name} {count}" for name, count in totals.items())
+    (success if not totals.get("retried") and not totals.get("abandoned") else warning)(f"Done: {summary}.")
+
+
+async def _drain(prune: bool) -> dict[str, int]:
+    sessions = partial(system_session, "command line: outbox-drain")
+    totals = dict.fromkeys(("delivered", "retried", "discarded", "abandoned"), 0)
+    while True:
+        report = await outbox.drain(sessions)
+        for name in totals:
+            totals[name] += getattr(report, name)
+        # A failed event is due again only later, so a batch that was not full ends the run.
+        if sum(getattr(report, name) for name in totals) < outbox.BATCH_SIZE:
+            break
+    if prune:
+        totals["removed"] = await outbox.prune(sessions)
+    return totals
+{%- endif %}

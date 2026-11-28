@@ -1,0 +1,86 @@
+{%- if enable_email %}
+"""What the e-mail providers do with a message from the outbox (Keelstone, issue #14)."""
+
+import logging
+from typing import Any
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from app.core.config import settings
+from app.services.email.providers.base import EmailMessage
+from app.services.email.providers.log import LogProvider
+{%- if email_provider == "smtp" %}
+from app.services.email.providers.smtp import SMTPProvider
+{%- endif %}
+
+pytestmark = pytest.mark.anyio
+LINK = "https://app.example/reset-password#token=" + "-".join(("not", "a", "real", "token"))
+
+
+def _message(**fields: Any) -> EmailMessage:
+    return EmailMessage(
+        to=["ada@example.com"],
+        from_email="noreply@mail.example",
+        subject="Reset your password",
+        html=f"<a href='{LINK}'>reset</a>",
+        text=f"Reset: {LINK}",
+        **fields,
+    )
+{%- if email_provider == "smtp" %}
+
+
+@pytest.mark.parametrize("delivery_id", ["0b6f2a8e-3d4c-4a8e-9f00-1c2d3e4f5a6b", None])
+async def test_smtp_derives_the_message_id_from_the_outbox_event(delivery_id: str | None) -> None:
+    """Every attempt of one event carries the same Message-ID, in the sender's domain."""
+    with patch("aiosmtplib.send", new=AsyncMock()) as sent:
+        result = await SMTPProvider("localhost", 25, "", "").send(_message(delivery_id=delivery_id))
+
+    assert result.accepted
+    header = sent.await_args.args[0]["Message-ID"]
+    assert header == (f"<{delivery_id}@mail.example>" if delivery_id else None)
+{%- endif %}
+
+
+@pytest.mark.parametrize("delivery_id", ["0b6f2a8e-3d4c-4a8e-9f00-1c2d3e4f5a6b", None])
+async def test_resend_sends_the_event_id_as_idempotency_key_within_the_handler_timeout(
+    monkeypatch: pytest.MonkeyPatch, delivery_id: str | None
+) -> None:
+    """Checked against a stand-in of the Resend SDK (resend 2.56: ``Emails.send(params,
+    options)``, ``RequestsClient(timeout=)``), installed only by projects that choose Resend."""
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from app.services.email.providers.resend import REQUEST_TIMEOUT_SECONDS, ResendProvider
+    from app.services.outbox import HANDLER_TIMEOUT
+
+    sdk = SimpleNamespace(
+        api_key=None,
+        default_http_client=None,
+        RequestsClient=lambda timeout: SimpleNamespace(timeout=timeout),
+        Emails=SimpleNamespace(send=MagicMock(return_value={"id": "sent-1"})),
+    )
+    monkeypatch.setitem(sys.modules, "resend", sdk)
+
+    result = await ResendProvider("-".join(("test", "key"))).send(_message(delivery_id=delivery_id))
+
+    assert result.accepted
+    assert sdk.default_http_client.timeout == REQUEST_TIMEOUT_SECONDS < HANDLER_TIMEOUT.total_seconds()
+    _, options = sdk.Emails.send.call_args.args
+    assert options == ({"idempotency_key": delivery_id} if delivery_id else None)
+
+
+@pytest.mark.parametrize(("environment", "previewed"), [("local", True), ("development", True), ("staging", False)])
+async def test_the_log_provider_previews_the_text_on_a_developer_machine_only(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, environment: str, previewed: bool
+) -> None:
+    monkeypatch.setattr(settings, "ENVIRONMENT", environment)
+    with caplog.at_level(logging.INFO, logger="app.services.email.providers.log"):
+        await LogProvider().send(_message())
+
+    [record] = [r for r in caplog.records if r.getMessage() == "email_send_simulated"]
+    assert hasattr(record, "preview") is previewed
+    if previewed:
+        assert LINK[:40] in record.preview
+{%- endif %}

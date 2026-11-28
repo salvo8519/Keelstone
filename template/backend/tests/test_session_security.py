@@ -286,11 +286,10 @@ async def test_registering_a_known_address_tells_its_owner_and_creates_nothing()
     from app.services.user import UserService
 
     owner = _user(locale="it")
-    email = MagicMock(send_account_exists=AsyncMock())
     with (
         patch("app.services.user.user_repo.get_by_email", new=AsyncMock(return_value=owner)),
         patch("app.services.user.user_repo.create", new=AsyncMock()) as create,
-        patch("app.services.user.get_email_service", return_value=email),
+        patch("app.services.account_emails.enqueue", new=AsyncMock()) as enqueued,
     ):
         result = await UserService(MagicMock()).register(
             UserRegister(email="ada@example.com", password="password123")
@@ -298,8 +297,10 @@ async def test_registering_a_known_address_tells_its_owner_and_creates_nothing()
 
     assert result is None
     create.assert_not_awaited()
-    email.send_account_exists.assert_awaited_once()
-    assert email.send_account_exists.await_args.kwargs["language"] == "it"
+    # Written to the outbox, in the owner's language (the e-mail itself: test_outbox_postgres.py).
+    enqueued.assert_awaited_once()
+    kind, payload = enqueued.await_args.args[1:]
+    assert (kind, payload["to"], payload["language"]) == ("account_email.account_exists", owner.email, "it")
 
 
 # --- Refresh token rotation (app/core/revoked_tokens.py) ----------------------------------

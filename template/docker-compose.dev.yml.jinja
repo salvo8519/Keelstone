@@ -51,6 +51,12 @@ services:
       - TASKIQ_BROKER_URL=redis://redis:6379/1
       - TASKIQ_RESULT_BACKEND=redis://redis:6379/1
 {%- endif %}
+{%- if use_arq %}
+      # Keelstone: the API enqueues ARQ jobs (uploads, outbox deliveries) on the worker's Redis.
+      - ARQ_REDIS_HOST=redis
+      - ARQ_REDIS_PORT=6379
+      - ARQ_REDIS_DB=2
+{%- endif %}
 {%- if use_prefect %}
       - PREFECT_API_URL=http://prefect-server:4200/api
 {%- endif %}
@@ -391,6 +397,57 @@ services:
       app:
         condition: service_started
       redis:
+        condition: service_healthy
+    restart: unless-stopped
+{%- endif %}
+
+{%- if use_arq %}
+
+  # Keelstone: upstream ran no ARQ worker in the development stack, so with ARQ no task (uploads,
+  # storage, outbox deliveries) ran under make dev. ARQ runs its cron jobs in the worker itself.
+  arq_worker:
+    image: {{ project_slug }}_backend:dev
+    pull_policy: never
+    container_name: {{ project_slug }}_arq_worker
+    volumes:
+      - ./backend/app:/app/app:ro
+      - media_data:/app/media
+{%- if use_chromadb %}
+      - chroma_data:/app/chroma_data
+{%- endif %}
+    command: arq app.worker.arq_app.WorkerSettings
+    env_file:
+      - ./backend/.env
+{%- if enable_file_storage %}
+      # Keelstone: documents in the Garage service below (settings in garage/).
+      - ./garage/storage.env
+      - ./garage/development.env
+{%- endif %}
+    environment:
+      - DEBUG=true
+      - POSTGRES_HOST=db
+{%- if use_qdrant %}
+      - QDRANT_HOST=qdrant
+      - QDRANT_PORT=6333
+{%- endif %}
+{%- if enable_redis %}
+      - REDIS_HOST=redis
+{%- endif %}
+{%- if use_milvus %}
+      - MILVUS_HOST=milvus
+      - MILVUS_PORT=19530
+{%- endif %}
+      - ARQ_REDIS_HOST=redis
+      - ARQ_REDIS_PORT=6379
+      - ARQ_REDIS_DB=2
+    networks:
+      - backend
+    depends_on:
+      app:
+        condition: service_started
+      redis:
+        condition: service_healthy
+      db:
         condition: service_healthy
     restart: unless-stopped
 {%- endif %}

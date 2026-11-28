@@ -43,6 +43,12 @@ services:
       - TASKIQ_BROKER_URL=redis://redis:6379/1
       - TASKIQ_RESULT_BACKEND=redis://redis:6379/1
 {%- endif %}
+{%- if use_arq %}
+      # Keelstone: the API enqueues ARQ jobs (uploads, outbox deliveries) on the worker's Redis.
+      - ARQ_REDIS_HOST=redis
+      - ARQ_REDIS_PORT=6379
+      - ARQ_REDIS_DB=2
+{%- endif %}
 {%- if use_prefect %}
       - PREFECT_API_URL=http://prefect-server:4200/api
 {%- endif %}

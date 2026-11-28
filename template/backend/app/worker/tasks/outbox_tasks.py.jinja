@@ -1,0 +1,107 @@
+{%- if enable_teams and use_postgresql and (use_celery or use_taskiq or use_arq) %}
+"""Outbox tasks: deliver the events of the transactional outbox, and prune them (Keelstone).
+
+The drain runs every minute and the pruning every day, on the scheduler of the task backend;
+a request that wrote events asks for a drain of those events at once (``enqueue_drain``).
+The work itself is in ``app/services/outbox.py``.
+"""
+
+import asyncio
+from dataclasses import asdict
+from typing import Any
+from uuid import UUID
+
+{%- if use_celery %}
+from celery import shared_task
+{%- elif use_taskiq %}
+from app.worker.taskiq_app import broker
+{%- endif %}
+
+from app.db.session import worker_sessions
+from app.services import outbox
+
+{%- if not use_celery %}
+
+# Seconds the API waits for the broker to take a delivery request; the scheduled drain covers
+# a request that could not be queued.
+ENQUEUE_TIMEOUT = 5
+{%- endif %}
+
+
+async def _drain(ids: list[str] | None) -> dict[str, Any]:
+    events = [UUID(event_id) for event_id in ids] if ids is not None else None
+    # One engine for the run, created in its event loop (app/db/session.py).
+    async with worker_sessions() as sessions:
+        return asdict(await outbox.drain(sessions, ids=events))
+
+
+async def _prune() -> dict[str, int]:
+    async with worker_sessions() as sessions:
+        return {"removed": await outbox.prune(sessions)}
+
+{%- if use_celery %}
+
+
+@shared_task(ignore_result=True)
+def drain_outbox_task(ids: list[str] | None = None) -> dict[str, Any]:
+    """Deliver the due events of the outbox (only ``ids`` when given), retries included."""
+    return asyncio.run(_drain(ids))
+
+
+@shared_task(ignore_result=True)
+def prune_outbox_task() -> dict[str, int]:
+    """Delete the events finished longer ago than the retention."""
+    return asyncio.run(_prune())
+
+
+# Publishing retries of a delivery request: bounded, so the thread that publishes cannot hang
+# on a broker that does not answer (the scheduled drain covers a request that is not queued).
+PUBLISH_RETRY_POLICY = {"max_retries": 2, "interval_start": 0, "interval_step": 0.5, "interval_max": 1}
+
+
+async def enqueue_drain(ids: list[str]) -> None:
+    """Queue the delivery of ``ids`` (the publish blocks on the broker: off the event loop)."""
+    await asyncio.to_thread(
+        drain_outbox_task.apply_async, args=[ids], retry=True, retry_policy=PUBLISH_RETRY_POLICY
+    )
+
+{%- elif use_taskiq %}
+
+
+@broker.task
+async def drain_outbox_task(ids: list[str] | None = None) -> dict[str, Any]:
+    """Deliver the due events of the outbox (only ``ids`` when given), retries included."""
+    return await _drain(ids)
+
+
+@broker.task
+async def prune_outbox_task() -> dict[str, int]:
+    """Delete the events finished longer ago than the retention."""
+    return await _prune()
+
+
+async def enqueue_drain(ids: list[str]) -> None:
+    """Queue the delivery of ``ids``."""
+    await asyncio.wait_for(drain_outbox_task.kiq(ids), ENQUEUE_TIMEOUT)
+
+{%- elif use_arq %}
+
+
+async def drain_outbox_task(ctx: dict[str, Any], ids: list[str] | None = None) -> dict[str, Any]:
+    """Deliver the due events of the outbox (only ``ids`` when given), retries included."""
+    return await _drain(ids)
+
+
+async def prune_outbox_task(ctx: dict[str, Any]) -> dict[str, int]:
+    """Delete the events finished longer ago than the retention."""
+    return await _prune()
+
+
+async def enqueue_drain(ids: list[str]) -> None:
+    """Queue the delivery of ``ids``."""
+    from app.worker.arq_pool import get_arq_pool
+
+    pool = await asyncio.wait_for(get_arq_pool(), ENQUEUE_TIMEOUT)
+    await asyncio.wait_for(pool.enqueue_job("drain_outbox_task", ids), ENQUEUE_TIMEOUT)
+{%- endif %}
+{%- endif %}

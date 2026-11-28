@@ -75,10 +75,12 @@ page for sign-in links (`/auth/magic-link`): a project that offers them builds t
 reads the fragment.
 
 Account e-mails (welcome, notice of a registration with a known address, confirmation links,
-notices, reset and sign-in links) are sent after the request, once its transaction is
-committed and its answer sent (FastAPI background tasks). A request that fails sends nothing,
-no row stays locked while a provider answers, and the time of the answer does not depend on
-how many e-mails the request sends.
+notices, reset and sign-in links) are events of the [transactional outbox](outbox.md), written
+in the transaction of the change. A request that fails sends nothing, and a committed change
+is announced even if the process stops right after its commit. The worker sends them: the
+request asks it to once its answer is sent, so no row stays locked while a provider answers and
+the time of the answer does not depend on how many e-mails the request sends. The links are
+made when the e-mail is sent: the outbox stores no token.
 
 Single sign-on relies on this: an account is never left on an address its user does not
 control, waiting for the owner of that address to use it. For accounts whose address was

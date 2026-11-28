@@ -16,6 +16,7 @@ from app.worker.tasks.rag_tasks import (
 )
 {%- endif %}
 {%- if enable_teams and use_postgresql %}
+from app.worker.tasks.outbox_tasks import drain_outbox_task, prune_outbox_task
 from app.worker.tasks.storage_tasks import cleanup_storage_task, migrate_object_task
 {%- endif %}
 {%- if enable_email and enable_billing %}
@@ -57,6 +58,8 @@ class WorkerSettings:
 {%- if enable_teams and use_postgresql %}
         migrate_object_task,
         cleanup_storage_task,
+        drain_outbox_task,
+        prune_outbox_task,
 {%- endif %}
 {%- if enable_email and enable_billing %}
         send_trial_reminders_task,
@@ -75,6 +78,9 @@ class WorkerSettings:
 {%- endif %}
 {%- if enable_teams and use_postgresql %}
         cron(cleanup_storage_task, hour=4, minute=30),
+        # Every minute (second 0 of each minute).
+        cron(drain_outbox_task),
+        cron(prune_outbox_task, hour=4, minute=45),
 {%- endif %}
 {%- if enable_email and enable_billing %}
         cron(send_trial_reminders_task, hour=9, minute=0),
