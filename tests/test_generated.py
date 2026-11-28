@@ -118,6 +118,7 @@ def test_prod_local_secrets_start_in_production(render: Render) -> None:
     assert result.returncode == 0, result.stderr[-3000:]
     checked = set(json.loads(result.stdout.strip().splitlines()[-1]))
     assert {"SECRET_KEY", "POSTGRES_PASSWORD", "S3_ACCESS_KEY", "S3_SECRET_KEY"} <= checked
+    assert "QDRANT_API_KEY" in checked, "the key Qdrant runs with in production"
 
 
 def test_default_project_frontend_passes_its_checks(render: Render) -> None:
@@ -227,7 +228,7 @@ def test_default_project_compose_stacks_are_valid(render: Render) -> None:
         "".join(
             line + "\n"
             for line in (project / ".env.prod-local").read_text(encoding="utf-8").splitlines()
-            if not line.startswith("ACME_EMAIL=")
+            if not line.startswith(("ACME_EMAIL=", "QDRANT_API_KEY="))
         ),
         encoding="utf-8",
     )
@@ -247,6 +248,9 @@ def test_default_project_compose_stacks_are_valid(render: Render) -> None:
         check=False,
     )
     assert refused.returncode != 0 and "ACME_EMAIL is required" in refused.stderr
+    # Qdrant runs with a key, which the API and the workers send: none starts without it.
+    assert "services.qdrant.environment" in refused.stderr
+    assert "QDRANT_API_KEY is required" in refused.stderr
     assert local["app"]["environment"]["ENVIRONMENT"] == "production"
     assert local["frontend"]["build"]["args"]["VITE_API_URL"] == "http://localhost:8000"
     images = {svc.get("image") for svc in resolved["prod"]["services"].values()}

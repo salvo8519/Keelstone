@@ -229,8 +229,6 @@ def test_skills_follow_the_components(render: Render, case: str, expected: set[s
 
 
 def test_provider_requires_a_compatible_framework(tmp_path: Path) -> None:
-    from conftest import ROOT
-
     with pytest.raises(ValueError, match="requires Pydantic AI"):
         run_copy(
             str(ROOT),
@@ -328,3 +326,67 @@ def test_production_compose_keeps_secrets_off_the_command_line(render: Render, c
     # A production value is required, not replaced by a stand-in.
     for name in ("ACME_EMAIL", "TRAEFIK_DASHBOARD_AUTH", "DOMAIN", "POSTGRES_PASSWORD"):
         assert f"${{{name}:-" not in compose, name
+
+
+def _environment(service: dict[str, Any]) -> dict[str, str]:
+    """The environment of a Compose service, written as a list or as a mapping."""
+    environment = service.get("environment") or {}
+    if isinstance(environment, dict):
+        return {name: str(value) for name, value in environment.items()}
+    return dict(entry.split("=", 1) for entry in environment)
+
+
+# Qdrant with each worker answer: the API and every worker service must send the key.
+QDRANT_WORKERS = {
+    "taskiq": {"taskiq_worker", "taskiq_scheduler"},
+    "celery": {"celery_worker", "celery_beat"},
+    "arq": {"arq_worker"},
+}
+
+
+@pytest.mark.parametrize("task_backend", list(QDRANT_WORKERS))
+def test_production_qdrant_requires_its_key(render: Render, task_backend: str) -> None:
+    """Qdrant runs with a required key, which the API and the workers send (issue 9)."""
+    project = render({"project_name": "acme_service", "task_backend": task_backend})
+    compose = yaml.safe_load((project / "docker-compose.prod.yml").read_text(encoding="utf-8"))
+    services = compose["services"]
+    required = _environment(services["qdrant"])["QDRANT__SERVICE__API_KEY"]
+    # Compose stops on a missing or empty value (":?"), with a message naming the variable.
+    assert re.fullmatch(r"\$\{QDRANT_API_KEY:\?QDRANT_API_KEY is required[^}]*\}", required)
+    clients = {name for name, service in services.items() if "QDRANT_HOST" in _environment(service)}
+    assert clients == {"app", *QDRANT_WORKERS[task_backend]}
+    for name in clients:
+        assert _environment(services[name])["QDRANT_API_KEY"] == required, name
+    # Only the API and the workers reach Qdrant: it is alone on its own internal network.
+    assert services["qdrant"]["networks"] == ["vector-store"]
+    members = {name for name, service in services.items() if "vector-store" in service["networks"]}
+    assert members == {"qdrant", *clients}
+    assert compose["networks"]["vector-store"]["internal"] is True
+
+
+@pytest.mark.parametrize("case", ["api-only-celery-langgraph", "arq-on-premise-llm"])
+def test_production_compose_without_qdrant_has_no_qdrant_key(render: Render, case: str) -> None:
+    compose = (render(answers(case)) / "docker-compose.prod.yml").read_text(encoding="utf-8")
+    assert "QDRANT" not in compose and "vector-store" not in compose
+
+
+QDRANT_STACKS = ["docker-compose.yml", "docker-compose.dev.yml", "docker-compose.prod.yml"]
+
+
+@pytest.mark.parametrize("stack", QDRANT_STACKS)
+def test_qdrant_health_check_uses_a_tool_of_its_image(render: Render, stack: str) -> None:
+    """The Qdrant image has no curl: the check is the probe of Qdrant's own Compose file."""
+    project = render(answers("defaults"))
+    services = yaml.safe_load((project / stack).read_text(encoding="utf-8"))["services"]
+    questions = next(yaml.safe_load_all((ROOT / "copier.yml").read_text(encoding="utf-8")))
+    probe = services["qdrant"]["healthcheck"]["test"]
+    assert probe == ["CMD-SHELL", questions["qdrant_health_check"]["default"]]
+    assert "curl" not in json.dumps(probe)
+
+
+@pytest.mark.parametrize("stack", ["docker-compose.yml", "docker-compose.dev.yml"])
+def test_development_qdrant_listens_on_loopback_only(render: Render, stack: str) -> None:
+    """Qdrant runs without a key in development: only this machine reaches it, over REST."""
+    project = render(answers("defaults"))
+    services = yaml.safe_load((project / stack).read_text(encoding="utf-8"))["services"]
+    assert services["qdrant"]["ports"] == ["127.0.0.1:6333:6333"]

@@ -227,7 +227,7 @@ Vectors are stored in **Milvus**. Configure with `MILVUS_HOST`, `MILVUS_PORT`,
 `MILVUS_DATABASE`, and `MILVUS_TOKEN`.
 {%- elif use_qdrant %}
 Vectors are stored in **Qdrant**. Configure with `QDRANT_HOST`, `QDRANT_PORT`,
-and optionally `QDRANT_API_KEY`.
+`QDRANT_API_KEY` (required in staging and production) and `QDRANT_HTTPS`.
 {%- elif use_chromadb %}
 Vectors are stored in **ChromaDB**. By default uses embedded/persistent mode
 (data in `CHROMA_PERSIST_DIR`). Set `CHROMA_HOST` for client-server mode.

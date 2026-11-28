@@ -208,15 +208,16 @@ services:
   qdrant:
     image: qdrant/qdrant:v1.19.2
     container_name: {{ project_slug }}_qdrant
+    # Keelstone: no key in development, so on this machine only; REST only (nothing uses gRPC).
     ports:
-      - "6333:6333"
-      - "6334:6334"
+      - "127.0.0.1:6333:6333"
     volumes:
       - qdrant_data:/qdrant/storage
     networks:
       - backend
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:6333/healthz"]
+      # Keelstone: the Qdrant image has no curl, so the upstream check never passed.
+      test: ["CMD-SHELL", "{{ qdrant_health_check }}"]
       interval: 10s
       timeout: 5s
       retries: 5

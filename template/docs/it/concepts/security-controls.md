@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/security-controls.md source_hash: ca6a0b3c8dbc -->
+<!-- i18n source: concepts/security-controls.md source_hash: 53fd8dc67e87 -->
 # Controlli di sicurezza e conformità
 
 Questa pagina collega i controlli della ISO/IEC 27001:2022 (Annex A) e i Trust Services
@@ -19,6 +19,7 @@ Ogni riga indica la sua evidenza. I test girano nella pipeline del progetto, qui
 | Privilegio minimo | A.5.15, A.8.2 | CC6.3 | Ruoli dell'organizzazione verificati nel database oltre che nel codice; API key limitate agli scope; conversazioni dei membri private anche per gli amministratori | `app/db/tenancy.py`, `tests/test_rbac_teams.py`, `tests/test_api_keys_postgres.py` |
 | Accessi privilegiati | A.8.2 | CC6.1 | Il lavoro fuori dalla row level security passa da `system_session(reason)` sul login proprietario, e ogni uso è registrato con la sua motivazione | `app/db/session.py` (logger `app.db.system`) |
 | Tenancy del retrieval | A.8.3 | C1.1 | Ogni vettore porta il proprio tenant; una ricerca senza lettore non restituisce nulla | `app/services/rag/tenancy.py`, `tests/test_rag_tenancy.py`, `tests/test_rag_search_scope.py` |
+| Accesso al vector store | A.8.3, A.8.22 | CC6.1, C1.1 | Con Qdrant come vector store, lo stack di produzione avvia Qdrant con una API key obbligatoria, che l'API e i worker inviano; solo loro condividono una rete con Qdrant; un avvio in staging o in produzione senza la chiave, o con una chiave debole, viene rifiutato, così come l'HTTP in chiaro verso un Qdrant fuori dalla rete privata (lì serve `QDRANT_HTTPS=true`); gli stack di sviluppo pubblicano Qdrant solo sull'interfaccia di loopback | `docker-compose.prod.yml`, `app/core/config.py`, `tests/test_qdrant_api_key.py` |
 | Autenticazione | A.8.5 | CC6.1, CC6.2 | Single sign-on con OpenID Connect (flusso authorization code con PKCE, ID token verificato, account abbinati solo tramite indirizzi verificati); nessun token negli URL | `app/core/oidc.py`, `tests/test_sso.py` |
 | Informazioni di autenticazione | A.5.17 | CC6.1 | Password salvate come hash Argon2id, hash precedenti aggiornati all'accesso; il tempo di accesso non rivela gli indirizzi registrati; segreti delle API key salvati come hash con chiave | `app/core/security.py`, `app/core/api_keys.py`, `tests/test_security.py`, `tests/test_services.py` |
 | Protezione della sessione | A.8.5, A.8.26 | CC6.1, CC6.7 | Token del browser in cookie HttpOnly e SameSite, fuori dalla portata degli script della pagina; scritture e WebSocket autenticate da cookie accettate solo da origini affidabili (CSRF) | `app/core/session_cookies.py`, `tests/test_session_cookies.py` |
@@ -68,6 +69,20 @@ Il software non copre, e un auditor chiederà di:
 - conservazione dei log, allarmi e risposta agli incidenti (da A.5.24 a A.5.28; SOC 2 da CC7.3
   a CC7.5);
 - penetration test e valutazione dei fornitori di modelli e di hosting;
+- il rischio residuo del vector store: la chiave di Qdrant è una sola chiave con accesso
+  completo, condivisa dall'API e dai worker e inviata in HTTP in chiaro sulla rete interna
+  dello stack; un container dell'API o di un worker compromesso può ancora leggere e scrivere i
+  vettori di ogni tenant. Non sono coperti la rotazione (`alt_api_key` di Qdrant), le chiavi in
+  sola lettura e il TLS tra i container; gli stack di sviluppo eseguono Qdrant senza chiave,
+  raggiungibile solo dalla macchina dello sviluppatore. Poiché la chiave viaggia in HTTP in
+  chiaro dentro lo stack, ogni avvio dell'API e dei worker registra l'avviso di qdrant-client
+  "Api key is used with an insecure connection": descrive questo rischio residuo e non è un
+  incidente. Su Kubernetes non è fornita alcuna NetworkPolicy: isolare Qdrant dagli altri
+  carichi del cluster è responsabilità dell'operatore. L'HTTP in chiaro è accettato per un nome
+  di servizio di una sola etichetta perché viene risolto dentro lo stack: il nome deve
+  corrispondere a un servizio Compose o a un Service Kubernetes, altrimenti i domini di ricerca
+  del resolver potrebbero portarlo altrove. Milvus non è offerto: la sua
+  autenticazione sarà attivata quando la sua risposta diventerà disponibile;
 - immagini di base vincolate al digest (`image:tag@sha256:...`): il generatore non può
   ottenere i digest, quindi le immagini sono vincolate al tag. Renovate aggiunge i digest alla
   prima esecuzione; con Dependabot vincolatele una volta da una macchina che raggiunge i

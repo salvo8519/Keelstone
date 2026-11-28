@@ -136,7 +136,8 @@ docker-shell: ## Open a shell in the backend container
 	print(f'CHANNEL_ENCRYPTION_KEY={t(32)}'){% endif %}{% if use_celery %}; \
 	print(f'FLOWER_PASSWORD={t(16)}'){% endif %}{% if enable_file_storage %}; \
 	print(f'GARAGE_RPC_SECRET={t(32)}'); print(f'GARAGE_ADMIN_TOKEN={t(32)}'); \
-	print(f'S3_ACCESS_KEY=GK{t(12)}'); print(f'S3_SECRET_KEY={t(32)}'){% endif %}" > $@
+	print(f'S3_ACCESS_KEY=GK{t(12)}'); print(f'S3_SECRET_KEY={t(32)}'){% endif %}{% if use_qdrant %}; \
+	print(f'QDRANT_API_KEY={t(32)}'){% endif %}" > $@
 	@echo "Generated .env.prod-local with random secrets (ignored by git)."
 
 prod-local: backend/.env .env.prod-local ## Build and start the production stack on localhost (production settings, plain HTTP)

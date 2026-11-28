@@ -17,6 +17,7 @@ on every change, not written once.
 | Least privilege | A.5.15, A.8.2 | CC6.3 | Roles of an organization checked in the database as well as in the code; API keys limited to scopes; members' conversations private even to administrators | `app/db/tenancy.py`, `tests/test_rbac_teams.py`, `tests/test_api_keys_postgres.py` |
 | Privileged access | A.8.2 | CC6.1 | Work outside row level security goes through `system_session(reason)` on the owner login, each use logged with its reason | `app/db/session.py` (logger `app.db.system`) |
 | Retrieval tenancy | A.8.3 | C1.1 | Every vector carries its tenant; a search without a reader returns nothing | `app/services/rag/tenancy.py`, `tests/test_rag_tenancy.py`, `tests/test_rag_search_scope.py` |
+| Vector store access | A.8.3, A.8.22 | CC6.1, C1.1 | With Qdrant as the vector store, the production stack starts Qdrant with a required API key, which the API and the workers send; only they share a network with Qdrant; a staging or production start without the key, or with a weak one, is refused, and so is plain HTTP to a Qdrant outside the private network (`QDRANT_HTTPS=true` is required there); the development stacks publish Qdrant on the loopback interface only | `docker-compose.prod.yml`, `app/core/config.py`, `tests/test_qdrant_api_key.py` |
 | Authentication | A.8.5 | CC6.1, CC6.2 | Single sign-on with OpenID Connect (code flow with PKCE, verified ID token, accounts matched only by verified addresses); no token in URLs | `app/core/oidc.py`, `tests/test_sso.py` |
 | Authentication information | A.5.17 | CC6.1 | Passwords hashed with Argon2id, older hashes upgraded at sign-in; sign-in time does not reveal registered addresses; API key secrets stored as a keyed hash | `app/core/security.py`, `app/core/api_keys.py`, `tests/test_security.py`, `tests/test_services.py` |
 | Session protection | A.8.5, A.8.26 | CC6.1, CC6.7 | Browser tokens in HttpOnly, SameSite cookies, out of reach of page scripts; cookie-authenticated writes and WebSockets accepted only from trusted origins (CSRF) | `app/core/session_cookies.py`, `tests/test_session_cookies.py` |
@@ -64,6 +65,18 @@ The software does not cover, and an auditor will ask about:
 - backups, restore tests and business continuity (A.8.13, A.5.30; SOC 2 availability);
 - log retention, alerting and incident response (A.5.24 to A.5.28; SOC 2 CC7.3 to CC7.5);
 - penetration tests and supplier assessments of the model providers and hosting;
+- the residual risk of the vector store: the Qdrant key is one key with full access, shared by
+  the API and the workers and sent over plain HTTP on the internal network of the stack; a
+  compromised API or worker container can still read and write the vectors of every tenant.
+  Rotation (Qdrant's `alt_api_key`), read-only keys and TLS between containers are not covered;
+  the development stacks run Qdrant without a key, reachable from the developer's machine only.
+  Because the key travels over plain HTTP inside the stack, every start of the API and of the
+  workers logs the warning of qdrant-client "Api key is used with an insecure connection": it
+  states this residual risk and is not an incident. On Kubernetes no NetworkPolicy is shipped:
+  isolating Qdrant from the other workloads of the cluster is the operator's responsibility.
+  Plain HTTP is accepted for a service name of one label because it is resolved inside the
+  stack: the name must match a Compose service or a Kubernetes Service, or the resolver's
+  search domains could lead it elsewhere. Milvus is not offered: its authentication will be enabled when its answer becomes available;
 - base images pinned by digest (`image:tag@sha256:...`): the generator cannot fetch digests,
   so the images are pinned by tag. Renovate adds the digests on its first run; with Dependabot,
   pin them once from a machine with registry access (`CONTRIBUTING.md`, Container images) and

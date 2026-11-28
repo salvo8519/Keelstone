@@ -1,0 +1,127 @@
+{%- if use_qdrant %}
+"""Qdrant runs with an API key wherever the application is deployed (Keelstone).
+
+Without a key, any container on the network of the vector store could read and write the
+vectors of every tenant, past the tenant filters of the application.
+"""
+
+import re
+import secrets
+from unittest.mock import MagicMock
+
+import pytest
+from pydantic import ValidationError
+
+from app.core.config import SECRETS_WHEN_DEPLOYED, WEAK_SECRET_RULE, Settings
+from app.services.rag import vectorstore
+
+
+def _settings(environment: str, **overrides: object) -> Settings:
+    values: dict[str, object] = {name: secrets.token_hex(32) for name in SECRETS_WHEN_DEPLOYED}
+    values |= {
+        "ENVIRONMENT": environment,
+        "DATA_ENCRYPTION_KEYS": [secrets.token_hex(32)],
+        "CORS_ORIGINS": ["https://app.example.com"],
+        **overrides,
+    }
+    present = {name: value for name, value in values.items() if name in Settings.model_fields}
+    return Settings(_env_file=None, **present)  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+@pytest.mark.parametrize("value", ["", "  ", "0" * 64, "qdrant"])
+def test_deployed_environments_refuse_a_missing_or_weak_qdrant_key(environment: str, value: str) -> None:
+    with pytest.raises(ValidationError, match=f"QDRANT_API_KEY {re.escape(WEAK_SECRET_RULE)}"):
+        _settings(environment, QDRANT_API_KEY=value)
+
+
+def test_deployed_environments_start_with_a_real_qdrant_key() -> None:
+    key = secrets.token_hex(32)
+    assert _settings("production", QDRANT_API_KEY=key).QDRANT_API_KEY == key
+
+
+@pytest.mark.parametrize("environment", ["local", "development"])
+def test_development_runs_qdrant_without_a_key(environment: str) -> None:
+    assert _settings(environment, QDRANT_API_KEY="").QDRANT_API_KEY == ""
+
+
+# Hosts reached inside a private network: plain HTTP is accepted there in a deployed environment.
+INTERNAL_HOSTS = [
+    "qdrant",  # a Compose service
+    "qdrant-service",  # a Kubernetes service in the same namespace
+    "localhost",
+    "127.0.0.1",
+    "127.10.0.2",
+    "::1",
+    "10.0.0.5",
+    "172.16.4.2",
+    "172.31.255.254",
+    "192.168.1.20",
+    "169.254.10.1",
+    "fe80::1",
+    "fd12:3456::1",
+    "[fd12:3456::1]",
+    "167772165",  # 10.0.0.5 written as one number
+]
+# Hosts that may be outside the network of the stack: the key would cross it in clear text.
+REMOTE_HOSTS = [
+    "xyz-example.eu-central.aws.cloud.qdrant.io",
+    "qdrant.example.com",
+    "qdrant.default.svc.cluster.local",
+    "8.8.8.8",
+    "172.32.0.1",
+    "100.64.0.1",
+    "2001:db8::1",
+    "2606:4700::1111",
+    "134744072",  # 8.8.8.8 written as one number: the resolver reads it as that address
+    "0x8080808",  # the same in hexadecimal
+]
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+@pytest.mark.parametrize("host", INTERNAL_HOSTS)
+def test_deployed_environments_accept_plain_http_to_an_internal_qdrant(environment: str, host: str) -> None:
+    assert _settings(environment, QDRANT_HOST=host, QDRANT_HTTPS=False).QDRANT_HOST == host
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+@pytest.mark.parametrize("host", REMOTE_HOSTS)
+def test_deployed_environments_refuse_plain_http_to_a_remote_qdrant(environment: str, host: str) -> None:
+    with pytest.raises(ValidationError, match="QDRANT_HTTPS=true"):
+        _settings(environment, QDRANT_HOST=host, QDRANT_HTTPS=False)
+
+
+@pytest.mark.parametrize("host", REMOTE_HOSTS)
+def test_deployed_environments_accept_tls_to_a_remote_qdrant(host: str) -> None:
+    assert _settings("production", QDRANT_HOST=host, QDRANT_HTTPS=True).QDRANT_HTTPS is True
+
+
+@pytest.mark.parametrize("environment", ["local", "development"])
+@pytest.mark.parametrize("host", REMOTE_HOSTS)
+def test_development_may_use_plain_http_to_any_qdrant(environment: str, host: str) -> None:
+    assert _settings(environment, QDRANT_HOST=host, QDRANT_HTTPS=False).QDRANT_HTTPS is False
+
+
+def _client_arguments(monkeypatch: pytest.MonkeyPatch, **values: object) -> dict[str, object]:
+    client = MagicMock()
+    monkeypatch.setattr(vectorstore, "AsyncQdrantClient", client)
+    for name, value in values.items():
+        monkeypatch.setattr(vectorstore.app_settings, name, value)
+    vectorstore.QdrantVectorStore(settings=MagicMock(), embedding_service=MagicMock())
+    return client.call_args.kwargs
+
+
+def test_the_client_sends_the_key_over_the_configured_scheme(monkeypatch: pytest.MonkeyPatch) -> None:
+    key = secrets.token_hex(32)
+    arguments = _client_arguments(monkeypatch, QDRANT_API_KEY=key, QDRANT_HTTPS=False)
+    assert arguments["api_key"] == key
+    assert arguments["https"] is False
+    assert _client_arguments(monkeypatch, QDRANT_API_KEY=key, QDRANT_HTTPS=True)["https"] is True
+
+
+def test_the_client_without_a_key_sends_none_over_plain_http(monkeypatch: pytest.MonkeyPatch) -> None:
+    """qdrant-client switches to HTTPS for any key that is not None, the empty one included."""
+    arguments = _client_arguments(monkeypatch, QDRANT_API_KEY="", QDRANT_HTTPS=False)
+    assert arguments["api_key"] is None
+    assert arguments["https"] is False
+{%- endif %}

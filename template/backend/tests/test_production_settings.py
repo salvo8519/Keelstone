@@ -97,6 +97,8 @@ def _production(environment: str = "production", **overrides: object) -> Setting
     }
     if "PROMETHEUS_AUTH_TOKEN" in Settings.model_fields:
         values.setdefault("PROMETHEUS_AUTH_TOKEN", secrets.token_hex(32))
+    if "QDRANT_API_KEY" in Settings.model_fields:
+        values.setdefault("QDRANT_API_KEY", secrets.token_hex(32))
     return Settings(_env_file=None, **values)  # type: ignore[call-arg]
 
 
@@ -380,6 +382,7 @@ def test_the_deployed_secret_lists_are_the_expected_ones() -> None:
     assert SECRETS_WHEN_DEPLOYED == (
         "SECRET_KEY",
         "API_KEY",
+        "QDRANT_API_KEY",
         "POSTGRES_PASSWORD",
         "POSTGRES_APP_PASSWORD",
         "CHANNEL_ENCRYPTION_KEY",
@@ -393,7 +396,6 @@ def test_the_deployed_secret_lists_are_the_expected_ones() -> None:
         "S3_RAG_ACCESS_KEY",
         "S3_RAG_SECRET_KEY",
         "IDP_SHARED_SECRET",
-        "QDRANT_API_KEY",
         "SLACK_SIGNING_SECRET",
         "STRIPE_SECRET_KEY",
         "STRIPE_WEBHOOK_SECRET",

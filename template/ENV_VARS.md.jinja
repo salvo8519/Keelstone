@@ -92,8 +92,10 @@ it does not measure randomness. Generate every secret with `openssl rand -hex 32
 | `MILVUS_URI` | **required** | `http://localhost:19530` | Milvus gRPC endpoint |
 | `MILVUS_TOKEN` | optional | — | Auth token (cloud Milvus) |
 {%- elif use_qdrant %}
-| `QDRANT_URL` | **required** | `http://localhost:6333` | Qdrant REST endpoint |
-| `QDRANT_API_KEY` | optional | — | Auth (cloud Qdrant) |
+| `QDRANT_HOST` | optional | `localhost` | Qdrant host (`qdrant` in the Compose stacks) |
+| `QDRANT_PORT` | optional | `6333` | Qdrant REST port |
+| `QDRANT_API_KEY` | **required** in staging and production | — | Key of the Qdrant server, sent with every request. The production stack starts Qdrant with it (`QDRANT__SERVICE__API_KEY`) and stops without it; generate it with `openssl rand -hex 32` (`make prod-local` does). A missing or weak key stops a deployed start. |
+| `QDRANT_HTTPS` | optional | `false` | `true` for a Qdrant served over TLS, such as Qdrant Cloud. In staging and production plain HTTP is accepted only when `QDRANT_HOST` is a service name of one label, localhost or loopback, or a private address (RFC 1918, link-local, unique local IPv6); otherwise the start is refused |
 {%- elif use_chromadb %}
 | `CHROMA_HOST` | optional | `localhost` | Chroma server host |
 | `CHROMA_PORT` | optional | `8000` | Chroma server port |

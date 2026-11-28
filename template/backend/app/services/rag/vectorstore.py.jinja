@@ -169,9 +169,11 @@ class QdrantVectorStore(BaseVectorStore):
         self.client = AsyncQdrantClient(
             host=app_settings.QDRANT_HOST,
             port=app_settings.QDRANT_PORT,
-            # QDRANT_API_KEY is str | None; pass directly without `or None`
-            # to avoid silently coercing empty strings to None.
-            api_key=app_settings.QDRANT_API_KEY,
+            # Keelstone: qdrant-client switches to HTTPS for any key that is not None, the empty
+            # one included, so every request to a plain HTTP Qdrant failed. No key is None, and
+            # the scheme is the setting's.
+            api_key=app_settings.QDRANT_API_KEY or None,
+            https=app_settings.QDRANT_HTTPS,
         )
 
     async def _ensure_collection(self, name: str) -> None:
