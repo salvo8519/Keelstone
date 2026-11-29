@@ -390,13 +390,23 @@ async def request_magic_link(
 @router.post("/magic-link/verify", response_model=Token)
 async def verify_magic_link(
     request: Request,
+    response: Response,
     body: MagicLinkVerifyRequest,
     user_service: AuthUserSvc,
 {%- if enable_session_management %}
     session_service: SessionSvc,
 {%- endif %}
 ) -> Any:
-    """Exchange a magic-link token for an access + refresh token pair."""
+    """Exchange a magic-link token for an access + refresh token pair.
+
+    \f
+    Keelstone: browsers keep the session in HttpOnly cookies, as after a password sign-in
+    (the frontend page ``/auth/magic-link``); upstream returned the tokens in the body only,
+    which the frontend does not store. A page of another site must not sign the browser into
+    the account of a link of its choice (login CSRF), and a refusal names its reason in
+    ``details.reason``.
+    """
+    refuse_foreign_origin(request)
     user = await user_service.consume_magic_link_token(body.token)
     access_token, refresh_token = issue_session_tokens(user)
 {%- if enable_session_management %}
@@ -407,5 +417,6 @@ async def verify_magic_link(
         user_agent=request.headers.get("User-Agent"),
     )
 {%- endif %}
+    set_session_cookies(response, access_token, refresh_token)
     return Token(access_token=access_token, refresh_token=refresh_token)
 {%- endif %}

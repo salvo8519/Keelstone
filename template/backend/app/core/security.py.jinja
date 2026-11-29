@@ -390,6 +390,30 @@ def verify_special_token(token: str, expected_type: str) -> dict[str, Any] | Non
     return payload
 
 
+# Keelstone: why a link sent by e-mail was refused, as ``details.reason`` of the 401, so that its
+# page can tell the user what to do next. Only the holder of a genuine link learns more than
+# "invalid": the signature is checked before the expiry is read.
+LINK_EXPIRED = "expired"
+LINK_USED = "used"
+LINK_INVALID = "invalid"
+
+
+def link_token_refusal(token: str, expected_type: str) -> str:
+    """The reason ``verify_special_token`` refused ``token``: ``LINK_EXPIRED`` for a genuine link
+    of ``expected_type`` past its expiry, ``LINK_INVALID`` for anything else."""
+    try:
+        jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
+    except jwt.ExpiredSignatureError:
+        # PyJWT checks the signature before the expiry: the token is genuine, only late.
+        payload = jwt.decode(
+            token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM], options={"verify_exp": False}
+        )
+        return LINK_EXPIRED if payload.get("type") == expected_type else LINK_INVALID
+    except jwt.PyJWTError:
+        return LINK_INVALID
+    return LINK_INVALID
+
+
 # Keelstone, from the official FastAPI template: new passwords are hashed with Argon2id (RFC 9106,
 # OWASP's first choice); bcrypt hashes of earlier versions are still verified and replaced with
 # Argon2id at the next sign-in (verify_and_update_password). Passwords are never stored.

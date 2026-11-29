@@ -96,7 +96,7 @@ api-contract:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 {%- if use_frontend %}
 
-# Keelstone: the official React frontend (Biome, translations, tsc and Vite). Its Playwright
+# Keelstone: the official React frontend (Biome, translations, unit tests, tsc and Vite). Its Playwright
 # suite needs a running stack and is not part of this job.
 frontend:
   stage: lint
@@ -107,6 +107,7 @@ frontend:
   script:
     - bunx biome check ./
     - bun run i18n:check
+    - bun run test:unit
     - bun run build
     # Keelstone: known vulnerabilities in the frontend dependencies.
     - bun audit --audit-level=high

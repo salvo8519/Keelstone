@@ -26,6 +26,16 @@ function Dashboard() {
           })}
         </h1>
         <p className="text-muted-foreground">{t("Welcome back.")}</p>
+        {currentUser && (
+          // Keelstone: the account in use, by its address: after a sign-in link, the reader sees
+          // whose account the link opened.
+          <p
+            className="text-sm text-muted-foreground"
+            data-testid="signed-in-as"
+          >
+            {t("Signed in as {{email}}", { email: currentUser.email })}
+          </p>
+        )}
       </div>
     </div>
   )

@@ -27,6 +27,19 @@ make lint      # lint and type checks
 The tests that need PostgreSQL (row level security, API keys, migrations) run against the
 database of `backend/.env` and skip themselves when it is not reachable.
 
+## Work on the frontend
+
+```bash
+cd frontend
+bun install
+bun run dev         # development server
+bun run test:unit   # unit tests, also run in CI
+bun run lint        # Biome
+```
+
+`bun run test` runs the Playwright tests against a running stack; the tests that read e-mails
+also need a Mailpit server (`MAILPIT_HOST`). They are not part of CI.
+
 ## Translations
 
 The API, the emails and the interface follow the [languages](concepts/languages.md) of the

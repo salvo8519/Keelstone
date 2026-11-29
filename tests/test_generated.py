@@ -122,11 +122,13 @@ def test_prod_local_secrets_start_in_production(render: Render) -> None:
 
 
 def test_default_project_frontend_passes_its_checks(render: Render) -> None:
-    """The official React frontend: Biome, translations, tsc and Vite against the Keelstone API."""
+    """The official React frontend: Biome, translations, unit tests, tsc and Vite against the
+    Keelstone API."""
     frontend = render({"project_name": "acme_service"}) / "frontend"
     _run(["bun", "install"], frontend)
     _run(["bunx", "biome", "check", "./"], frontend)
     _run(["bun", "run", "i18n:check"], frontend)
+    _run(["bun", "run", "test:unit"], frontend)
     _run(["bun", "run", "build"], frontend)
 
 

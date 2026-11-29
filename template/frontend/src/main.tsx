@@ -13,6 +13,7 @@ import { client } from "./client/client.gen"
 import { ThemeProvider } from "./components/theme-provider"
 import { Toaster } from "./components/ui/sonner"
 import { currentLanguage } from "./i18n"
+import { API_URL, presentsCredential } from "./lib/api"
 import { ORGANIZATION_HEADER, session } from "./lib/session"
 import "./index.css"
 import "./brand.css"
@@ -21,7 +22,7 @@ import { routeTree } from "./routeTree.gen"
 // Keelstone: the session travels in HttpOnly cookies (src/lib/session.ts), sent with every
 // request to the API's origin.
 client.setConfig({
-  baseURL: import.meta.env.VITE_API_URL ?? "",
+  baseURL: API_URL,
   withCredentials: true,
 })
 
@@ -38,7 +39,6 @@ client.instance.interceptors.request.use((config) => {
 
 // Keelstone: an expired access token is renewed once from the refresh cookie, and the request is
 // sent again; when renewal fails the session is over. One renewal serves concurrent requests.
-const SESSION_URL = "/api/v1/auth/session"
 let renewal: Promise<unknown> | null = null
 client.instance.interceptors.response.use(undefined, async (error) => {
   const request = error.config
@@ -47,12 +47,16 @@ client.instance.interceptors.response.use(undefined, async (error) => {
     error.response?.status === 401 &&
     request &&
     !request._renewed &&
-    !String(request.url).startsWith(SESSION_URL) &&
+    !request.sessionRenewal &&
+    !presentsCredential(request.url) &&
     session.isSignedIn()
   if (!renewable) return Promise.reject(error)
-  renewal ??= AuthService.refreshSession().finally(() => {
-    renewal = null
-  })
+  // Marked, not recognised by its address: a refused renewal must never wait for itself.
+  renewal ??= AuthService.refreshSession({ sessionRenewal: true }).finally(
+    () => {
+      renewal = null
+    },
+  )
   try {
     await renewal
   } catch {
@@ -63,9 +67,14 @@ client.instance.interceptors.response.use(undefined, async (error) => {
 })
 
 // Only 401 ends the session. A 403 is a missing role or scope in the active organization
-// (upstream signed the user out on 403 too).
+// (upstream signed the user out on 403 too). Upstream also ended it on the 401 of a wrong
+// password or an expired link, reloading the page before its message could be read.
 const handleApiError = (error: Error) => {
-  if (error instanceof AxiosError && error.response?.status === 401) {
+  if (
+    error instanceof AxiosError &&
+    error.response?.status === 401 &&
+    !presentsCredential(error.config?.url)
+  ) {
     session.signOut()
     window.location.href = "/login"
   }

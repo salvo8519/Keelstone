@@ -7,7 +7,7 @@ import { z } from "zod"
 
 import { OauthService } from "@/client"
 import { AuthLayout } from "@/components/Common/AuthLayout"
-import { completeSignIn } from "@/hooks/useAuth"
+import { completeSignIn, openApplication } from "@/hooks/useAuth"
 import { t } from "@/i18n"
 
 export const Route = createFileRoute("/auth/callback")({
@@ -34,8 +34,7 @@ function SsoCallback() {
       .then((languageChanged) => {
         // Remove the code from the address bar and the history.
         window.history.replaceState(null, "", "/")
-        if (languageChanged) window.location.assign("/")
-        else navigate({ to: "/" })
+        openApplication(languageChanged, navigate)
       })
       .catch(failed)
   }, [code, navigate])

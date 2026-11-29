@@ -20,3 +20,8 @@ export const createUser = async ({
   await AuthService.register({ body: user, throwOnError: true })
   return { email, full_name: user.full_name }
 }
+
+// Keelstone: the frontend has no form for it yet; the API sends the link to a registered address.
+export const requestSignInLink = async (email: string) => {
+  await AuthService.requestMagicLink({ body: { email }, throwOnError: true })
+}

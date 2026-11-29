@@ -6,8 +6,7 @@ import { useQuery } from "@tanstack/react-query"
 import { OauthService } from "@/client"
 import { Button } from "@/components/ui/button"
 import { N_, t } from "@/i18n"
-
-const API_URL = import.meta.env.VITE_API_URL ?? ""
+import { API_PREFIX, API_URL } from "@/lib/api"
 
 export function SsoButtons() {
   const { data: providers } = useQuery({
@@ -21,7 +20,7 @@ export function SsoButtons() {
       {providers.map((provider) => (
         <Button key={provider.name} variant="outline" asChild>
           <a
-            href={`${API_URL}/api/v1/oauth/${encodeURIComponent(provider.name)}/login`}
+            href={`${API_URL}${API_PREFIX}/oauth/${encodeURIComponent(provider.name)}/login`}
           >
             {t("Continue with {{provider}}", { provider: provider.label })}
           </a>

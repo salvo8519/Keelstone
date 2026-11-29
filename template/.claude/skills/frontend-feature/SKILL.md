@@ -21,7 +21,7 @@ Query, components from shadcn/ui, strings translated with i18next.
    `src/components/ui/`. Add a sidebar entry in `src/components/Sidebar/` if the page needs one.
 5. **Text.** Wrap every visible string in `t("...")` and add its Italian translation to
    `src/locales/it.json`. `bun run i18n:check` fails on a missing one.
-6. **Check.** `bun run lint`, `bun run i18n:check`, `bun run build`.
+6. **Check.** `bun run lint`, `bun run i18n:check`, `bun run test:unit`, `bun run build`.
 
 ## Rules
 

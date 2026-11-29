@@ -1,4 +1,4 @@
-<!-- i18n source: getting-started.md source_hash: 7eddfa2b3d51 -->
+<!-- i18n source: getting-started.md source_hash: 5d8d985772e4 -->
 # Per iniziare
 
 ## Requisiti
@@ -27,6 +27,19 @@ make lint      # lint e controllo dei tipi
 
 I test che richiedono PostgreSQL (row level security, API key, migrazioni) usano il database
 di `backend/.env` e si saltano da soli quando non è raggiungibile.
+
+## Lavorare sul frontend
+
+```bash
+cd frontend
+bun install
+bun run dev         # server di sviluppo
+bun run test:unit   # test unitari, eseguiti anche in CI
+bun run lint        # Biome
+```
+
+`bun run test` esegue i test Playwright su uno stack in esecuzione; i test che leggono le email
+richiedono anche un server Mailpit (`MAILPIT_HOST`). Non fanno parte della CI.
 
 ## Traduzioni
 
