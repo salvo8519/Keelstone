@@ -189,9 +189,7 @@ described above. [How Keelstone is assembled](docs/en/concepts/assembly.md) expl
 
 Keelstone, pronounced /ˈkiːl.stoʊn/ (KEEL-stone), joins the keel, the beam that carries a
 ship, and the keystone, the stone that holds an arch together: the part every generated
-service rests on. Until November 2026 the project was called Keelson; the name changed because
-another Python project already publishes under it.
-
+service rests on.
 ## Licence
 
 Apache License 2.0 (see [LICENSE](LICENSE) and [NOTICE](NOTICE)). The notices of the two
