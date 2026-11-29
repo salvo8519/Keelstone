@@ -169,13 +169,8 @@ async def update_avatar(db: AsyncSession, user_id: UUID, avatar_url: str) -> Use
     return user
 
 
-async def delete(db: AsyncSession, user_id: UUID) -> User | None:
-    """Delete a user."""
-    user = await get_by_id(db, user_id)
-    if user:
-        await db.delete(user)
-        await db.flush()
-    return user
+# Keelstone: no ``delete``. An account is deleted by the purge only (app/services/account_deletion.py);
+# upstream's delete ran with the application login, which row level security refused silently.
 
 
 {%- if enable_memory %}

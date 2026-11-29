@@ -1,0 +1,1254 @@
+{%- if enable_teams and use_postgresql and enable_email %}
+"""Deletion of an account: a scheduled request, then a purge (Keelstone, issue #13).
+
+The requests run through the application against a real database, under row level security;
+the purge runs as the worker runs it. Each dependent row is checked: gone, kept without the
+user, or pseudonymised, as the decision of issue #13 says.
+"""
+
+import secrets
+import uuid
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import text
+
+from app.api.deps import get_redis
+from app.core.config import settings
+from app.core.security import (
+    DELETION_SCHEDULED,
+    create_magic_link_token,
+    create_refresh_token,
+    get_password_hash,
+    issue_session_tokens,
+)
+from app.db.models.user import User
+from app.db.tenancy import Principal
+from app.main import app
+from app.repositories import account_deletion_repo, user_repo
+from app.services import account_deletion, account_emails, outbox
+from app.services.organization import OrganizationService
+from tests.fakes import MemoryRedis
+from tests.postgres import SegregatedDatabase, acting_as, insert_row, require_postgres, segregated_database, serving
+
+pytestmark = pytest.mark.anyio
+
+API = settings.API_V1_STR
+
+
+def _password() -> str:
+    """A password made at run time (no secret-shaped literal in the sources)."""
+    return f"pw-{secrets.token_hex(8)}"
+
+
+PASSWORD = _password()
+
+
+@pytest.fixture
+async def database() -> AsyncIterator[SegregatedDatabase]:
+    await require_postgres("account deletion")
+    async with segregated_database() as database:
+        yield database
+
+
+@pytest.fixture
+def mailbox() -> AsyncIterator[MagicMock]:
+    """The e-mails the application sends, without sending them."""
+    email = MagicMock()
+    for method in ("send_account_deletion_scheduled", "send_welcome", "send_magic_link", "send_password_reset"):
+        setattr(email, method, AsyncMock())
+    with patch("app.services.account_emails.get_email_service", return_value=email):
+        yield email
+
+
+@pytest.fixture
+def deliveries(database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """The worker takes the deliveries a request asks for (app/services/outbox.py)."""
+    asked: list[Any] = []
+
+    async def worker(ids: Any) -> None:
+        asked.append(list(ids))
+        await outbox.drain(database.system, ids=ids)
+
+    monkeypatch.setattr(outbox, "request_delivery", worker)
+    return asked
+
+
+@pytest.fixture
+async def client(database: SegregatedDatabase, mailbox: MagicMock, deliveries: list[Any]) -> AsyncIterator[AsyncClient]:
+    redis = MemoryRedis()
+    app.dependency_overrides[get_redis] = lambda: redis
+    with serving(app, database):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+            yield ac
+    app.dependency_overrides.clear()
+
+
+async def _user(database: SegregatedDatabase, email: str, **fields: Any) -> User:
+    fields.setdefault("hashed_password", get_password_hash(PASSWORD))
+    async with database.system() as db:
+        user = await user_repo.create(db, email=email, **fields)
+        await OrganizationService(db).create_personal_org(user.id, email)
+        await db.commit()
+        return user
+
+
+async def _admin(database: SegregatedDatabase, email: str = "root@example.com") -> User:
+    return await _user(database, email, role="admin", is_app_admin=True)
+
+
+async def _reload(database: SegregatedDatabase, user_id: uuid.UUID) -> User | None:
+    async with database.system() as db:
+        return await user_repo.get_by_id(db, user_id)
+
+
+async def _rows(database: SegregatedDatabase, statement: str, **params: Any) -> list[Any]:
+    async with database.system() as db:
+        result = await db.execute(text(statement), params)
+        return list(result) if result.returns_rows else []
+
+
+async def _execute(database: SegregatedDatabase, statement: str, **params: Any) -> None:
+    async with database.system() as db:
+        await db.execute(text(statement), params)
+        await db.commit()
+
+
+def _bearer(user: User) -> dict[str, str]:
+    return {"Authorization": f"Bearer {issue_session_tokens(user)[0]}"}
+
+
+def _proof() -> dict[str, str]:
+    """The re-authentication of the test users (they all have PASSWORD)."""
+    return {"current_password": PASSWORD}
+
+
+def _delete_me(client: AsyncClient, user: User, headers: dict[str, str] | None = None) -> Any:
+    return client.request(
+        "DELETE", f"{API}/users/me", json={"current_password": PASSWORD}, headers=headers or _bearer(user)
+    )
+
+
+async def _make_due(database: SegregatedDatabase, user_id: uuid.UUID) -> None:
+    """Move the request back beyond the grace period."""
+    await _execute(
+        database,
+        "UPDATE users SET deletion_requested_at = now() - make_interval(days => :days + 1)"
+        " WHERE id = :id AND deletion_requested_at IS NOT NULL",
+        days=settings.ACCOUNT_DELETION_GRACE_DAYS,
+        id=user_id,
+    )
+
+
+class FakeVectorStore:
+    """The vector store calls of the purge, recorded."""
+
+    def __init__(self, collections: set[str] | None = None) -> None:
+        self.collections = set(collections or ())
+        self.dropped: list[str] = []
+        self.documents: list[tuple[str, str]] = []
+
+    async def list_collections(self) -> list[str]:
+        return sorted(self.collections)
+
+    async def delete_collection(self, name: str) -> None:
+        self.collections.discard(name)
+        self.dropped.append(name)
+
+    async def delete_document(self, collection: str, document: str) -> None:
+        self.documents.append((collection, document))
+
+
+async def _purge(database: SegregatedDatabase, **options: Any) -> Any:
+    return await account_deletion.purge_due(database.system, **options)
+
+
+# --- The request -------------------------------------------------------------------------
+
+
+async def test_a_request_deactivates_the_account_ends_its_sessions_and_schedules_the_purge(
+    client, database, mailbox
+) -> None:
+    ada = await _user(database, "ada@example.com")
+    old_session = _bearer(ada)
+
+    answer = await _delete_me(client, ada)
+
+    assert answer.status_code == 202, answer.text
+    body = answer.json()
+    assert body["status"] == "scheduled" and body["user_id"] == str(ada.id)
+    requested, purge_after = (datetime.fromisoformat(body[key]) for key in ("requested_at", "purge_after"))
+    assert purge_after - requested == timedelta(days=settings.ACCOUNT_DELETION_GRACE_DAYS)
+    stored = await _reload(database, ada.id)
+    assert stored is not None, "scheduled, not purged"
+    assert (stored.is_active, stored.deletion_requested_at, stored.token_epoch) == (False, requested, ada.token_epoch + 1)
+    assert (await client.get(f"{API}/users/me", headers=old_session)).status_code == 401
+    mailbox.send_account_deletion_scheduled.assert_awaited_once()
+    notice = mailbox.send_account_deletion_scheduled.await_args.kwargs
+    assert (notice["to"], notice["deletion_date"]) == ("ada@example.com", purge_after.date().isoformat())
+    # The browser is signed out too.
+    assert any("Max-Age=0" in cookie or "expires=" in cookie.lower() for cookie in answer.headers.get_list("set-cookie"))
+
+
+async def test_the_notice_is_written_in_the_transaction_of_the_request(client, database, monkeypatch) -> None:
+    """Never a success without the schedule: a failure after the notice was written undoes both."""
+    ada = await _user(database, "ada@example.com")
+
+    async def audit_down(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("audit log unavailable")
+
+    monkeypatch.setattr(account_deletion, "record_audit", audit_down)
+    with pytest.raises(RuntimeError):
+        await account_deletion.request_deletion(ada.id, actor_id=ada.id)
+
+    stored = await _reload(database, ada.id)
+    assert stored is not None and stored.is_active and stored.deletion_requested_at is None
+    assert stored.token_epoch == ada.token_epoch
+    assert await _rows(database, "SELECT id FROM outbox_events WHERE kind = :k", k=account_emails.DELETION_NOTICE_KIND) == []
+
+    monkeypatch.undo()
+    await account_deletion.request_deletion(ada.id, actor_id=ada.id)
+    events = await _rows(database, "SELECT payload FROM outbox_events WHERE kind = :k", k=account_emails.DELETION_NOTICE_KIND)
+    assert [payload["user_id"] for (payload,) in events] == [str(ada.id)]
+
+
+async def test_a_second_request_returns_the_schedule_in_force(client, database, mailbox) -> None:
+    ada = await _user(database, "ada@example.com")
+    first = await account_deletion.request_deletion(ada.id, actor_id=ada.id)
+    again = await account_deletion.request_deletion(ada.id, actor_id=ada.id)
+    assert again == first
+    events = await _rows(database, "SELECT id FROM outbox_events WHERE kind = :k", k=account_emails.DELETION_NOTICE_KIND)
+    assert len(events) == 1
+
+
+async def test_the_only_owner_of_an_organization_with_members_is_refused(client, database, mailbox) -> None:
+    ada = await _user(database, "ada@example.com")
+    bob = await _user(database, "bob@example.com")
+    team = await _team(database, "Team", owner=ada.id, members={bob.id: "member"})
+
+    refused = await _delete_me(client, ada)
+
+    assert refused.status_code == 409, refused.text
+    problem = refused.json()
+    assert problem["code"] == "CONFLICT"
+    assert problem["details"]["reason"] == account_deletion.OWNERSHIP_TRANSFER_REQUIRED
+    assert problem["details"]["organizations"] == [{"id": str(team), "name": "Team"}]
+    stored = await _reload(database, ada.id)
+    assert stored is not None and stored.is_active and stored.deletion_requested_at is None
+    assert await _rows(database, "SELECT id FROM outbox_events WHERE kind = :k", k=account_emails.DELETION_NOTICE_KIND) == []
+    mailbox.send_account_deletion_scheduled.assert_not_awaited()
+
+    # With a second owner the organization keeps an owner: the request is accepted.
+    await _execute(database, "UPDATE organization_members SET role = 'owner' WHERE user_id = :u AND organization_id = :o", u=bob.id, o=team)
+    assert (await _delete_me(client, ada)).status_code == 202
+
+
+async def test_an_administrators_account_is_deleted_only_once_the_role_is_removed(client, database) -> None:
+    root = await _admin(database)
+    other = await _admin(database, "other@example.com")
+    for user, route in (
+        (root, f"{API}/users/me"),
+        (root, f"{API}/admin/users/{root.id}"),
+        (other, f"{API}/admin/users/{other.id}"),
+        (other, f"{API}/users/{other.id}"),
+    ):
+        refused = await client.request("DELETE", route, json=_proof(), headers=_bearer(root))
+        assert refused.status_code == 409, (route, refused.text)
+        assert refused.json()["details"]["reason"] == account_deletion.ADMINISTRATOR
+        stored = await _reload(database, user.id)
+        assert stored is not None and stored.is_active and stored.deletion_requested_at is None
+    # A plain user again: the deletion goes ahead.
+    demoted = await client.patch(f"{API}/admin/users/{other.id}", json={"role": "user"}, headers=_bearer(root))
+    assert demoted.status_code == 200, demoted.text
+    assert (await client.request("DELETE", f"{API}/admin/users/{other.id}", json=_proof(), headers=_bearer(root))).status_code == 202
+
+
+async def test_a_deactivated_account_is_not_scheduled_so_a_cancellation_cannot_reactivate_it(client, database) -> None:
+    root = await _admin(database)
+    ada = await _user(database, "ada@example.com", is_active=False)
+
+    refused = await client.request("DELETE", f"{API}/admin/users/{ada.id}", json=_proof(), headers=_bearer(root))
+
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["details"]["reason"] == account_deletion.ACCOUNT_INACTIVE
+    stored = await _reload(database, ada.id)
+    assert stored is not None and not stored.is_active and stored.deletion_requested_at is None
+
+
+async def test_pending_invitations_sent_go_with_the_request(client, database) -> None:
+    ada = await _user(database, "ada@example.com")
+    bob = await _user(database, "bob@example.com")
+    team = await _team(database, "Team", owner=bob.id, members={ada.id: "admin"})
+    later = datetime.now(UTC) + timedelta(days=1)
+    async with database.system() as s:
+        pending = await insert_row(s, "invitations", organization_id=team, email="dan@example.com", invited_by_user_id=ada.id,
+                                   token=uuid.uuid4().hex, expires_at=later)
+        accepted = await insert_row(s, "invitations", organization_id=team, email="eve@example.com", invited_by_user_id=ada.id,
+                                    token=uuid.uuid4().hex, expires_at=later, status="accepted")
+        await s.commit()
+
+    assert (await _delete_me(client, ada)).status_code == 202
+
+    assert {i for (i,) in await _rows(database, "SELECT id FROM invitations")} == {accepted}
+    assert pending
+
+
+# --- Reactivation is the cancellation only -------------------------------------------------
+
+
+async def test_an_administrator_cannot_reactivate_a_scheduled_account_by_editing_it(client, database) -> None:
+    root = await _admin(database)
+    ada = await _user(database, "ada@example.com")
+    await account_deletion.request_deletion(ada.id, actor_id=ada.id)
+
+    for route in (f"{API}/admin/users/{ada.id}", f"{API}/users/{ada.id}"):
+        refused = await client.patch(route, json={"is_active": True}, headers=_bearer(root))
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["details"]["cancel"].endswith(f"/admin/users/{ada.id}/deletion")
+    stored = await _reload(database, ada.id)
+    assert stored is not None and not stored.is_active and stored.deletion_requested_at is not None
+    # Other changes are not refused.
+    renamed = await client.patch(f"{API}/admin/users/{ada.id}", json={"full_name": "A."}, headers=_bearer(root))
+    assert renamed.status_code == 200, renamed.text
+
+
+async def test_a_scheduled_account_reactivated_by_other_means_still_cannot_sign_in_nor_be_purged(
+    client, database
+) -> None:
+    """Defence in depth: the active flag set back directly (a script, the database) lifts neither."""
+    ada = await _user(database, "ada@example.com")
+    await account_deletion.request_deletion(ada.id, actor_id=ada.id)
+    await _execute(database, "UPDATE users SET is_active = true WHERE id = :u", u=ada.id)
+    await _make_due(database, ada.id)
+
+    refused = await client.post(f"{API}/auth/login", data={"username": "ada@example.com", "password": PASSWORD})
+    assert refused.status_code == 401
+    assert refused.json()["details"]["reason"] == DELETION_SCHEDULED
+    assert (await _purge(database)).purged == 0
+    assert await _reload(database, ada.id) is not None
+
+
+# --- Signing in during the grace period ---------------------------------------------------
+
+
+async def test_every_way_of_signing_in_is_refused_during_the_grace_period(client, database) -> None:
+    ada = await _user(database, "ada@example.com")
+    refresh = issue_session_tokens(ada)[1]
+    await account_deletion.request_deletion(ada.id, actor_id=ada.id)
+    stored = await _reload(database, ada.id)
+    assert stored is not None
+
+    password = await client.post(f"{API}/auth/login", data={"username": "ada@example.com", "password": PASSWORD})
+    link = create_magic_link_token(str(ada.id), stored.magic_link_epoch, address=stored.email)
+    magic = await client.post(f"{API}/auth/magic-link/verify", json={"token": link})
+    renewed = await client.post(f"{API}/auth/refresh", json={"refresh_token": refresh})
+    current = create_refresh_token(ada.id, version=stored.token_epoch)
+    renewed_current = await client.post(f"{API}/auth/refresh", json={"refresh_token": current})
+
+    for refused in (password, magic, renewed, renewed_current):
+        assert refused.status_code == 401, refused.text
+        assert refused.json()["details"]["reason"] == DELETION_SCHEDULED
+
+
+async def test_a_deactivated_account_keeps_its_own_reason(client, database) -> None:
+    ada = await _user(database, "ada@example.com", is_active=False)
+    refused = await client.post(f"{API}/auth/login", data={"username": "ada@example.com", "password": PASSWORD})
+    assert refused.status_code == 401
+    assert refused.json()["details"]["reason"] == "account_disabled"
+    assert (await _reload(database, ada.id)) is not None
+
+
+async def test_the_links_of_a_purged_account_are_invalid_and_do_not_name_it(client, database) -> None:
+    """Every link sent by e-mail refuses the same way once its account is gone (one rule,
+    UserService._redeeming): 401 with the reason ``invalid``, and the account's id not given back."""
+    from app.core.security import create_email_change_token, create_password_reset_token
+
+    ada = await _user(database, "ada@example.com")
+    stored = await _reload(database, ada.id)
+    assert stored is not None
+    async with database.system() as db:
+        hashed = await user_repo.get_password_hash(db, ada.id)
+    links = {
+        "/auth/magic-link/verify": {"token": create_magic_link_token(str(ada.id), stored.magic_link_epoch, address=stored.email)},
+        "/auth/password-reset/confirm": {
+            "token": create_password_reset_token(str(ada.id), hashed, address=stored.email),
+            "new_password": _password(),
+        },
+        "/auth/email/confirm": {"token": create_email_change_token(stored, "ada@new.example")},
+    }
+    await account_deletion.request_deletion(ada.id, actor_id=ada.id)
+    for route, body in links.items():
+        scheduled = await client.post(f"{API}{route}", json=body)
+        assert scheduled.status_code == 401, (route, scheduled.text)
+        assert scheduled.json()["details"]["reason"] == DELETION_SCHEDULED, route
+    await _make_due(database, ada.id)
+    assert (await _purge(database)).purged == 1
+
+    for route, body in links.items():
+        refused = await client.post(f"{API}{route}", json=body)
+        assert refused.status_code == 401, (route, refused.text)
+        assert refused.json()["details"] == {"reason": "invalid"}, route
+        assert str(ada.id) not in refused.text, route
+
+
+# --- Administrators -----------------------------------------------------------------------
+
+
+async def test_an_administrator_schedules_a_deletion_on_the_same_path(client, database, mailbox) -> None:
+    root = await _admin(database)
+    ada = await _user(database, "ada@example.com")
+    bob = await _user(database, "bob@example.com")
+
+    by_admin = await client.request("DELETE", f"{API}/admin/users/{ada.id}", json=_proof(), headers=_bearer(root))
+    by_users_route = await client.request("DELETE", f"{API}/users/{bob.id}", json=_proof(), headers=_bearer(root))
+
+    for answer, user in ((by_admin, ada), (by_users_route, bob)):
+        assert answer.status_code == 202, answer.text
+        assert answer.json()["status"] == "scheduled"
+        stored = await _reload(database, user.id)
+        assert stored is not None and not stored.is_active and stored.deletion_requested_at is not None
+    audit = await _rows(
+        database,
+        "SELECT actor_user_id, target_id FROM app_admin_audit_logs WHERE action = :a ORDER BY created_at",
+        a=account_deletion.REQUESTED,
+    )
+    assert sorted(audit) == sorted([(root.id, str(ada.id)), (root.id, str(bob.id))])
+    assert mailbox.send_account_deletion_scheduled.await_count == 2
+    unknown = await client.request("DELETE", f"{API}/admin/users/{uuid.uuid4()}", json=_proof(), headers=_bearer(root))
+    assert unknown.status_code == 404
+    assert (await client.delete(f"{API}/admin/users/{bob.id}", headers=_bearer(ada))).status_code == 401
+
+
+@pytest.mark.parametrize("route", ["/admin/users/{id}", "/users/{id}"])
+@pytest.mark.parametrize("proof", [None, {"current_password": None}, {"current_password": "wrong-password-1"}])
+async def test_an_administrator_proves_their_identity_again_to_delete_an_account(
+    client, database, route: str, proof: dict | None
+) -> None:
+    root = await _admin(database)
+    ada = await _user(database, "ada@example.com")
+    url = API + route.format(id=ada.id)
+
+    refused = await client.request("DELETE", url, json=proof, headers=_bearer(root))
+
+    assert refused.status_code == 400, refused.text
+    stored = await _reload(database, ada.id)
+    assert stored is not None and stored.is_active and stored.deletion_requested_at is None
+    assert (await client.request("DELETE", url, json=_proof(), headers=_bearer(root))).status_code == 202
+
+
+async def test_an_administrator_without_a_password_needs_a_recent_sign_in(client, database) -> None:
+    from app.core.security import create_access_token
+    from app.services.user import REAUTHENTICATION_WINDOW
+
+    root = await _user(database, "root@example.com", role="admin", is_app_admin=True, hashed_password=None)
+    ada = await _user(database, "ada@example.com")
+    stale = int(datetime.now(UTC).timestamp() - REAUTHENTICATION_WINDOW.total_seconds() - 5)
+    token = create_access_token(root.id, version=root.token_epoch, signed_in_at=stale)
+
+    refused = await client.delete(f"{API}/admin/users/{ada.id}", headers={"Authorization": f"Bearer {token}"})
+
+    assert refused.status_code == 403
+    assert refused.json()["details"]["reason"] == "recent_sign_in_required"
+    stored = await _reload(database, ada.id)
+    assert stored is not None and stored.deletion_requested_at is None
+
+
+async def test_an_administrator_cancels_a_scheduled_deletion(client, database) -> None:
+    root = await _admin(database)
+    ada = await _user(database, "ada@example.com")
+    bob = await _user(database, "bob@example.com")
+    await account_deletion.request_deletion(ada.id, actor_id=ada.id)
+
+    assert (await client.delete(f"{API}/admin/users/{ada.id}/deletion", headers=_bearer(bob))).status_code == 403
+    cancelled = await client.delete(f"{API}/admin/users/{ada.id}/deletion", headers=_bearer(root))
+
+    assert cancelled.status_code == 200, cancelled.text
+    assert cancelled.json()["deletion_requested_at"] is None and cancelled.json()["is_active"] is True
+    stored = await _reload(database, ada.id)
+    assert stored is not None and stored.is_active and stored.deletion_requested_at is None
+    signed_in = await client.post(f"{API}/auth/login", data={"username": "ada@example.com", "password": PASSWORD})
+    assert signed_in.status_code == 200, signed_in.text
+    assert (await client.delete(f"{API}/admin/users/{ada.id}/deletion", headers=_bearer(root))).status_code == 404
+    await _make_due(database, ada.id)
+    assert (await _purge(database)).purged == 0, "a cancelled request is never purged"
+    actions = await _rows(database, "SELECT action FROM app_admin_audit_logs WHERE target_id = :t", t=str(ada.id))
+    assert {action for (action,) in actions} == {account_deletion.REQUESTED, account_deletion.CANCELLED}
+
+
+# --- The purge ----------------------------------------------------------------------------
+
+
+async def _team(
+    database: SegregatedDatabase, name: str, *, owner: uuid.UUID, members: dict[uuid.UUID, str] | None = None
+) -> uuid.UUID:
+    async with database.system() as s:
+        org = await insert_row(s, "organizations", name=name, slug=f"{name.lower()}-{uuid.uuid4().hex[:6]}", created_by_user_id=owner)
+        await insert_row(s, "organization_members", organization_id=org, user_id=owner, role="owner")
+        for member, role in (members or {}).items():
+            await insert_row(s, "organization_members", organization_id=org, user_id=member, role=role, invited_by_user_id=owner)
+        await s.commit()
+    return org
+
+
+async def _personal(database: SegregatedDatabase, user: uuid.UUID) -> uuid.UUID:
+    (org,) = (await _rows(database, "SELECT id FROM organizations WHERE created_by_user_id = :u AND is_personal", u=user))[0]
+    return org
+
+
+async def _object(s: Any, *, user: uuid.UUID | None = None, org: uuid.UUID | None = None) -> uuid.UUID:
+    object_id = uuid.uuid4()
+    owner = f"org/{org}" if org else f"user/{user}"
+    return await insert_row(
+        s, "stored_objects", id=object_id, organization_id=org, user_id=user, size=1,
+        content_type="text/plain", backend="local", storage_key=f"{owner}/{object_id}", status="available",
+    )
+
+
+async def _event(s: Any, kind: str, payload: dict[str, Any], **state: Any) -> uuid.UUID:
+    return await insert_row(s, "outbox_events", kind=kind, payload=payload, idempotency_key=f"{kind}:{uuid.uuid4()}", **state)
+
+
+async def test_the_purge_deletes_keeps_and_pseudonymises_as_decided(client, database, mailbox) -> None:
+    ada = await _user(database, "Ada@Example.com", full_name="Ada")
+    bob = await _user(database, "bob@example.com")
+    personal = await _personal(database, ada.id)
+    team = await _team(database, "Team", owner=bob.id, members={ada.id: "admin"})
+    solo = await _team(database, "Solo", owner=ada.id)
+    now = datetime.now(UTC)
+    async with database.system() as s:
+        # Ada invited a colleague into Team (membership row of bob is the owner's).
+        carol = await insert_row(s, "users", email="carol@example.com", hashed_password="x")
+        await insert_row(s, "organization_members", organization_id=team, user_id=carol, role="member", invited_by_user_id=ada.id)
+        private = await insert_row(s, "conversations", user_id=ada.id, organization_id=team, title="private")
+        shared = await insert_row(s, "conversations", user_id=ada.id, organization_id=team, title="shared")
+        in_personal = await insert_row(s, "conversations", user_id=ada.id, organization_id=personal, title="personal")
+        in_solo_by_key = await insert_row(s, "conversations", organization_id=solo, title="key of solo")
+        bobs = await insert_row(s, "conversations", user_id=bob.id, organization_id=team, title="bob")
+        team_by_key = await insert_row(s, "conversations", organization_id=team, title="key of team")
+        message = await insert_row(s, "messages", conversation_id=shared, role="user", content="hello")
+        for conversation in (private, in_personal, in_solo_by_key):
+            await insert_row(s, "messages", conversation_id=conversation, role="user", content="secret")
+        await insert_row(s, "conversation_shares", conversation_id=shared, shared_by=ada.id, shared_with=bob.id, permission="view")
+        link = await insert_row(s, "conversation_shares", conversation_id=shared, shared_by=ada.id, share_token=uuid.uuid4().hex)
+        await insert_row(s, "conversation_shares", conversation_id=bobs, shared_by=bob.id, shared_with=ada.id, permission="view")
+        await insert_row(s, "message_ratings", message_id=message, user_id=ada.id, rating=1)
+        attachment = await _object(s, user=ada.id)
+        await insert_row(s, "chat_files", user_id=ada.id, message_id=message, filename="a.txt", mime_type="text/plain",
+                         size=1, stored_object_id=attachment, file_type="text")
+        await insert_row(s, "user_slash_commands", user_id=ada.id, name="mine")
+        key_by_ada = await insert_row(s, "api_keys", organization_id=team, name="ada", prefix=f"k_{uuid.uuid4().hex[:12]}",
+                                      secret_hash="0" * 64, scopes=["agent:run"], created_by_user_id=ada.id)
+        key_by_bob = await insert_row(s, "api_keys", organization_id=team, name="bob", prefix=f"k_{uuid.uuid4().hex[:12]}",
+                                      secret_hash="0" * 64, scopes=["agent:run"], created_by_user_id=bob.id)
+        later = now + timedelta(days=1)
+        pending_sent = await insert_row(s, "invitations", organization_id=team, email="dan@example.com", invited_by_user_id=ada.id,
+                                        token=uuid.uuid4().hex, expires_at=later)
+        accepted_sent = await insert_row(s, "invitations", organization_id=team, email="carol@example.com", invited_by_user_id=ada.id,
+                                         token=uuid.uuid4().hex, expires_at=later, status="accepted", accepted_by_user_id=carol)
+        received = await insert_row(s, "invitations", organization_id=team, email="ada@example.com", invited_by_user_id=bob.id,
+                                    token=uuid.uuid4().hex, expires_at=later, status="accepted", accepted_by_user_id=ada.id)
+        received_pending = await insert_row(s, "invitations", organization_id=team, email="ADA@example.com",
+                                            invited_by_user_id=bob.id, token=uuid.uuid4().hex, expires_at=later)
+        # Accepted under an address Ada had before: found by its acceptor.
+        received_before = await insert_row(s, "invitations", organization_id=team, email="ada.old@example.com",
+                                           invited_by_user_id=bob.id, token=uuid.uuid4().hex, expires_at=later,
+                                           status="accepted", accepted_by_user_id=ada.id)
+{%- if enable_rag %}
+        kb_personal = await insert_row(s, "knowledge_bases", scope="personal", owner_user_id=ada.id, organization_id=team,
+                                       name="mine", collection_name="kb_ada")
+        kb_solo = await insert_row(s, "knowledge_bases", scope="org", owner_user_id=ada.id, organization_id=solo,
+                                   name="solo", collection_name="kb_solo")
+        kb_team = await insert_row(s, "knowledge_bases", scope="org", owner_user_id=ada.id, organization_id=team,
+                                   name="team", collection_name="kb_team")
+        document_object = await _object(s, org=team)
+        team_object = await _object(s, org=team)
+        await insert_row(s, "rag_documents", knowledge_base_id=kb_personal, organization_id=team, collection_name="kb_ada",
+                         filename="mine.pdf", filetype="pdf", stored_object_id=document_object, vector_document_id="v1", status="done")
+        await insert_row(s, "rag_documents", knowledge_base_id=kb_solo, organization_id=solo, collection_name="kb_solo",
+                         filename="solo.pdf", filetype="pdf", vector_document_id="v2", status="done")
+        await insert_row(s, "rag_documents", knowledge_base_id=kb_team, organization_id=team, collection_name="kb_team",
+                         filename="team.pdf", filetype="pdf", stored_object_id=team_object, vector_document_id="v3", status="done")
+        await insert_row(s, "rag_documents", knowledge_base_id=None, organization_id=solo, collection_name="loose",
+                         filename="loose.pdf", filetype="pdf", vector_document_id="v4", status="done")
+{%- endif %}
+        ada_id, ada_mail = str(ada.id), "ada@example.com"
+        # Other people's addresses that contain Ada's: never matched, never replaced.
+        lookalikes = ["lada@example.com", {"to": "ada@example.com.evil.org"}]
+        as_actor = await insert_row(s, "app_admin_audit_logs", actor_user_id=ada.id, action="api_key.created",
+                                    details={"prefix": "k_1"}, ip_address="203.0.113.7")
+        impersonated = await insert_row(s, "app_admin_audit_logs", actor_user_id=ada.id, action="api_key.created",
+                                        details={"acting_admin_id": str(bob.id)}, ip_address="198.51.100.9")
+        as_target = await insert_row(s, "app_admin_audit_logs", actor_user_id=bob.id, action="admin.user.update",
+                                     target_type="user", target_id=ada_id, ip_address="198.51.100.1",
+                                     details={"email": "ADA@example.com", "target_email": ada_mail,
+                                              "full_name": "Ada Lovelace", "previous_email": "ada.old@example.com",
+                                              "acting_admin_id": ada_id, "note": f"moved {ada_mail} away",
+                                              "keys": [ada_id], "others": lookalikes})
+        mentions = await insert_row(s, "app_admin_audit_logs", actor_user_id=bob.id, action="invitation.created",
+                                    target_type="user", target_id=str(carol),
+                                    details={"email": "carol@example.com", "full_name": "Carol", "cc": "ADA@Example.COM"})
+        unrelated = await insert_row(s, "app_admin_audit_logs", actor_user_id=bob.id, action="admin.user.update",
+                                     target_type="user", target_id=str(bob.id),
+                                     details={"email": "bob@example.com", "others": lookalikes})
+        welcome = account_emails.kind(account_emails.EmailKey.WELCOME)
+        sent = await _event(s, welcome, {"user_id": ada_id, "to": ada_mail}, sent_at=now, finished_at=now, next_attempt_at=None)
+        abandoned = await _event(s, welcome, {"user_id": ada_id, "to": ada_mail}, finished_at=now, next_attempt_at=None,
+                                 last_error="abandoned: x")
+        unknown_reset = await _event(s, account_emails.kind(account_emails.EmailKey.PASSWORD_RESET),
+                                     {"user_id": None, "to": "ADA@example.com"})
+        bobs_event = await _event(s, welcome, {"user_id": str(bob.id), "to": "bob@example.com"})
+        await s.commit()
+    await account_deletion.request_deletion(ada.id, actor_id=ada.id)
+    (notice,) = (await _rows(database, "SELECT id FROM outbox_events WHERE kind = :k", k=account_emails.DELETION_NOTICE_KIND))[0]
+    # Delivered meanwhile: the purge deletes the sent notice too.
+    await outbox.drain(database.system, ids=[notice])
+    assert mailbox.send_account_deletion_scheduled.await_count == 1
+    await _make_due(database, ada.id)
+    # Whole values only, in the database's selection too: the entries that name Ada.
+    async with database.system() as db:
+        naming = {entry.id for entry in await account_deletion_repo.audit_entries_naming(db, ada.id, "Ada@Example.com")}
+    assert {as_actor, impersonated, as_target, mentions} <= naming
+    assert unrelated not in naming
+
+    report = await _purge(database)
+
+    assert (report.purged, report.failed) == (1, 0)
+    alias = str(account_deletion.pseudonym(ada.id))
+    assert await _reload(database, ada.id) is None
+    # Organizations: the personal and the single-member ones go, Team stays without its creator.
+    assert {o for (o,) in await _rows(database, "SELECT id FROM organizations")} == {team, await _personal(database, bob.id)}
+    assert await _rows(database, "SELECT created_by_user_id FROM organizations WHERE id = :o", o=team) == [(bob.id,)]
+    assert await _rows(database, "SELECT invited_by_user_id FROM organization_members WHERE user_id = :u", u=carol) == [(None,)]
+    # Conversations: the shared one is kept without author; the others of Ada and of the
+    # deleted organizations go; Bob's and the Team key's stay.
+    conversations = {c: (u, deleted) for c, u, deleted in await _rows(database, "SELECT id, user_id, author_deleted FROM conversations")}
+    assert conversations == {shared: (None, True), bobs: (bob.id, False), team_by_key: (None, False)}
+    shares = await _rows(database, "SELECT id, shared_by, shared_with FROM conversation_shares ORDER BY shared_with")
+    assert [(share_by, share_with) for _, share_by, share_with in shares] == [(None, bob.id)]
+    assert link not in {s for s, _, _ in shares}
+    assert await _rows(database, "SELECT id FROM messages WHERE conversation_id = :c", c=shared) == [(message,)]
+    assert await _rows(database, "SELECT id FROM chat_files") == [], "the attachment goes, the message stays"
+    assert await _rows(database, "SELECT id FROM message_ratings") == []
+    assert await _rows(database, "SELECT id FROM user_slash_commands") == []
+    assert {k for (k,) in await _rows(database, "SELECT id FROM api_keys")} == {key_by_bob}
+    assert key_by_ada not in {k for (k,) in await _rows(database, "SELECT id FROM api_keys")}
+    # Invitations: the pending one Ada sent goes; the accepted one stays without its inviter;
+    # the one she received names her pseudonym and nobody accepted it any more.
+    invitations = {i: (email, by, accepted_by) for i, email, by, accepted_by in await _rows(
+        database, "SELECT id, email, invited_by_user_id, accepted_by_user_id FROM invitations")}
+    assert pending_sent not in invitations
+    assert received_pending not in invitations, "pending invitations to Ada go"
+    assert invitations[accepted_sent] == ("carol@example.com", None, carol)
+    assert invitations[received] == (alias, bob.id, None)
+    assert invitations[received_before] == (alias, bob.id, None)
+    # Stored objects: Ada's go (the bytes with the storage cleanup); the documents' of Team stay.
+    owners = await _rows(database, "SELECT user_id FROM stored_objects WHERE user_id IS NOT NULL")
+    assert owners == []
+{%- if enable_rag %}
+    assert {k for (k,) in await _rows(database, "SELECT id FROM knowledge_bases")} == {kb_team}
+    assert {d for (d,) in await _rows(database, "SELECT collection_name FROM rag_documents")} == {"kb_team"}
+    assert {o for (o,) in await _rows(database, "SELECT id FROM stored_objects")} == {team_object}
+    # The vectors go after the commit, through the outbox, retried until the store answers.
+    store = FakeVectorStore({"kb_ada", "kb_solo", "kb_team", "loose"})
+    vector_events = [e for (e,) in await _rows(database, "SELECT id FROM outbox_events WHERE kind LIKE 'vector_store.%'")]
+    assert len(vector_events) == 3
+    with patch("app.services.vector_cleanup.build_vector_store", return_value=store):
+        assert (await outbox.drain(database.system, ids=vector_events)).delivered == 3
+    assert sorted(store.dropped) == ["kb_ada", "kb_solo"]
+    assert store.documents == [("loose", "v4")]
+    assert store.collections == {"kb_team", "loose"}
+{%- endif %}
+    # Audit: kept, every occurrence of Ada replaced by one pseudonym.
+    audit = {i: (actor, target, details, ip) for i, actor, target, details, ip in await _rows(
+        database, "SELECT id, actor_user_id, target_id, details, ip_address FROM app_admin_audit_logs")}
+    # Ada's own actions lose her address; an administrator acting through an impersonation keeps theirs.
+    assert audit[as_actor] == (uuid.UUID(alias), None, {"prefix": "k_1"}, None)
+    assert audit[impersonated] == (uuid.UUID(alias), None, {"acting_admin_id": str(bob.id)}, "198.51.100.9")
+    # About Ada: personal keys replaced whatever their value (a previous address included),
+    # her id and address replaced as whole values; free text and other people's addresses stay.
+    assert audit[as_target] == (bob.id, alias, {
+        "email": alias, "target_email": alias, "full_name": alias, "previous_email": alias,
+        "acting_admin_id": alias, "note": f"moved {ada_mail} away", "keys": [alias], "others": lookalikes,
+    }, "198.51.100.1")
+    # About someone else: only the values that are Ada's.
+    assert audit[mentions][2] == {"email": "carol@example.com", "full_name": "Carol", "cc": alias}
+    assert audit[unrelated] == (bob.id, str(bob.id), {"email": "bob@example.com", "others": lookalikes}, None)
+    requested = [entry for entry in audit.values() if entry[0] == uuid.UUID(alias) and entry[1] == alias]
+    assert len(requested) == 1, "the request entry names the pseudonym as actor and target"
+    assert requested[0][3] is None
+    # Outbox: Ada's events go, abandoned and sent included; Bob's stays.
+    events = {e for (e,) in await _rows(database, "SELECT id FROM outbox_events WHERE kind NOT LIKE 'vector_store.%'")}
+    assert events == {bobs_event}
+    assert not {sent, abandoned, unknown_reset, notice} & events
+    # The pseudonym is a UUID, stable, and not the id.
+    assert alias == str(account_deletion.pseudonym(ada.id)) != ada_id
+    assert (await _purge(database)).purged == 0, "nothing left to purge"
+
+
+async def test_a_kept_conversation_is_not_reachable_by_the_organizations_api_keys(client, database) -> None:
+    ada = await _user(database, "ada@example.com")
+    bob = await _user(database, "bob@example.com")
+    team = await _team(database, "Team", owner=bob.id, members={ada.id: "member"})
+    async with database.system() as s:
+        shared = await insert_row(s, "conversations", user_id=ada.id, organization_id=team, title="shared")
+        await insert_row(s, "messages", conversation_id=shared, role="user", content="private words")
+        await insert_row(s, "conversation_shares", conversation_id=shared, shared_by=ada.id, shared_with=bob.id, permission="edit")
+        by_key = await insert_row(s, "conversations", organization_id=team, title="key")
+        await s.commit()
+    await account_deletion.request_deletion(ada.id, actor_id=ada.id)
+    await _make_due(database, ada.id)
+    assert (await _purge(database)).purged == 1
+
+    service = Principal(organization_id=team, service=True)
+
+    async def visible(principal: Principal, table: str) -> set[Any]:
+        with acting_as(principal):
+            async with database.app() as session:
+                return set((await session.execute(text(f"SELECT id FROM {table}"))).scalars())
+
+    assert await visible(service, "conversations") == {by_key}
+    assert await visible(service, "messages") == set()
+    with acting_as(service):
+        async with database.app() as session:
+            changed = await session.execute(text("UPDATE conversations SET title = 'x' WHERE id = :c"), {"c": shared})
+            removed = await session.execute(text("DELETE FROM conversations WHERE id = :c"), {"c": shared})
+            await session.commit()
+    assert (changed.rowcount, removed.rowcount) == (0, 0)
+    # The member it was shared with still reads it.
+    assert await visible(Principal(user_id=bob.id, organization_id=team), "conversations") >= {shared}
+
+
+async def test_the_purge_waits_for_the_grace_period(client, database) -> None:
+    ada = await _user(database, "ada@example.com")
+    await account_deletion.request_deletion(ada.id, actor_id=ada.id)
+
+    assert (await _purge(database)).purged == 0
+    assert (await _purge(database, ids=[ada.id])).purged == 0
+    assert await _reload(database, ada.id) is not None
+    await _make_due(database, ada.id)
+    assert (await _purge(database, ids=[uuid.uuid4()])).purged == 0, "only the accounts named"
+    assert (await _purge(database, ids=[ada.id])).purged == 1
+
+
+class Crash(BaseException):
+    """The worker process stops (not an error the purge can handle)."""
+
+
+async def test_a_crash_in_the_middle_of_a_batch_leaves_each_account_whole(client, database, monkeypatch) -> None:
+    ada = await _user(database, "ada@example.com")
+    bob = await _user(database, "bob@example.com")
+    for user in (ada, bob):
+        await account_deletion.request_deletion(user.id, actor_id=user.id)
+        await _make_due(database, user.id)
+    await _execute(database, "UPDATE users SET deletion_requested_at = deletion_requested_at - interval '1 hour' WHERE id = :u", u=ada.id)
+    original = account_deletion_repo.delete_outbox_events
+    calls: list[uuid.UUID] = []
+
+    async def crashing(db: Any, user_id: uuid.UUID, *args: Any, **kwargs: Any) -> int:
+        calls.append(user_id)
+        if user_id == bob.id:
+            raise Crash
+        return await original(db, user_id, *args, **kwargs)
+
+    monkeypatch.setattr(account_deletion_repo, "delete_outbox_events", crashing)
+    with pytest.raises(Crash):
+        await _purge(database)
+
+    assert calls == [ada.id, bob.id], "the older request first"
+    assert await _reload(database, ada.id) is None
+    bob_after = await _reload(database, bob.id)
+    assert bob_after is not None and bob_after.deletion_requested_at is not None
+    assert len(await _rows(database, "SELECT id FROM organizations WHERE created_by_user_id = :u", u=bob.id)) == 1
+    assert await _rows(database, "SELECT id FROM outbox_events WHERE payload ->> 'user_id' = :u", u=str(bob.id))
+
+    monkeypatch.setattr(account_deletion_repo, "delete_outbox_events", original)
+    assert (await _purge(database)).purged == 1
+    assert await _reload(database, bob.id) is None
+    assert await _rows(database, "SELECT id FROM organizations") == []
+    assert (await _purge(database)).purged == 0
+
+
+async def test_an_account_that_fails_does_not_stop_the_others(client, database, monkeypatch) -> None:
+    ada = await _user(database, "ada@example.com")
+    bob = await _user(database, "bob@example.com")
+    for user in (ada, bob):
+        await account_deletion.request_deletion(user.id, actor_id=user.id)
+        await _make_due(database, user.id)
+    original = account_deletion_repo.delete_api_keys_created_by
+
+    async def failing(db: Any, user_id: uuid.UUID) -> None:
+        if user_id == ada.id:
+            raise RuntimeError("store unavailable")
+        await original(db, user_id)
+
+    monkeypatch.setattr(account_deletion_repo, "delete_api_keys_created_by", failing)
+    report = await _purge(database)
+
+    assert (report.purged, report.failed) == (1, 1)
+    assert await _reload(database, ada.id) is not None and await _reload(database, bob.id) is None
+    assert len(await _rows(database, "SELECT id FROM organizations WHERE created_by_user_id = :u", u=ada.id)) == 1
+
+
+@pytest.mark.parametrize(("roles", "heir"), [({"bob": "member", "carol": "admin"}, "carol"), ({"bob": "member", "carol": "viewer"}, "bob")])
+async def test_a_team_left_without_owner_at_purge_passes_to_the_oldest_admin_else_member(
+    client, database, roles: dict[str, str], heir: str
+) -> None:
+    ada = await _user(database, "ada@example.com")
+    people = {"bob": await _user(database, "bob@example.com"), "carol": await _user(database, "carol@example.com")}
+    team = await _team(database, "Team", owner=ada.id)
+    await account_deletion.request_deletion(ada.id, actor_id=ada.id)
+    async with database.system() as s:  # members added meanwhile by the platform administration
+        for offset, name in enumerate(("bob", "carol")):
+            await insert_row(s, "organization_members", organization_id=team, user_id=people[name].id, role=roles[name],
+                             joined_at=datetime.now(UTC) - timedelta(days=10 - offset))
+        await s.commit()
+    await _make_due(database, ada.id)
+
+    report = await _purge(database)
+
+    assert (report.purged, report.failed) == (1, 0)
+    assert await _reload(database, ada.id) is None
+    owners = await _rows(database, "SELECT user_id FROM organization_members WHERE organization_id = :o AND role = 'owner'", o=team)
+    assert owners == [(people[heir].id,)]
+    audit = await _rows(database, "SELECT actor_user_id, organization_id, target_id FROM app_admin_audit_logs WHERE action = :a",
+                        a=account_deletion.OWNERSHIP_TRANSFERRED)
+    assert audit == [(account_deletion.pseudonym(ada.id), team, str(people[heir].id))]
+
+
+# --- Kept conversations go with their last reader ------------------------------------------
+
+
+async def _kept_conversations(database: SegregatedDatabase) -> tuple[Any, ...]:
+    """Ada (deleted) shared one conversation with Bob and one with Carol, in Team (owner Dan).
+    Returns (ada, bob, carol, dan, team, shared with bob, shared with carol, bob's share id)."""
+    ada = await _user(database, "ada@example.com")
+    bob = await _user(database, "bob@example.com")
+    carol = await _user(database, "carol@example.com")
+    dan = await _user(database, "dan@example.com")
+    team = await _team(database, "Team", owner=dan.id, members={ada.id: "member", bob.id: "member", carol.id: "member"})
+    async with database.system() as s:
+        with_bob = await insert_row(s, "conversations", user_id=ada.id, organization_id=team, title="bob")
+        with_carol = await insert_row(s, "conversations", user_id=ada.id, organization_id=team, title="carol")
+        share = await insert_row(s, "conversation_shares", conversation_id=with_bob, shared_by=ada.id, shared_with=bob.id)
+        await insert_row(s, "conversation_shares", conversation_id=with_carol, shared_by=ada.id, shared_with=carol.id)
+        await s.commit()
+    await account_deletion.request_deletion(ada.id, actor_id=ada.id)
+    await _make_due(database, ada.id)
+    assert (await _purge(database)).purged == 1
+    kept = {c for (c,) in await _rows(database, "SELECT id FROM conversations WHERE author_deleted")}
+    assert kept == {with_bob, with_carol}
+    return ada, bob, carol, dan, team, with_bob, with_carol, share
+
+
+async def _kept(database: SegregatedDatabase) -> set[Any]:
+    return {c for (c,) in await _rows(database, "SELECT id FROM conversations WHERE author_deleted")}
+
+
+async def test_a_kept_conversation_goes_when_its_last_reader_is_purged(client, database) -> None:
+    _, bob, _, _, _, with_bob, with_carol, _ = await _kept_conversations(database)
+    await account_deletion.request_deletion(bob.id, actor_id=bob.id)
+    await _make_due(database, bob.id)
+    assert (await _purge(database)).purged == 1
+    assert await _kept(database) == {with_carol}
+    assert with_bob
+
+
+async def test_a_kept_conversation_goes_when_its_last_reader_leaves(client, database) -> None:
+    from app.services.member import MemberService
+
+    _, bob, _, _, team, _, with_carol, _ = await _kept_conversations(database)
+    with acting_as(Principal(user_id=bob.id, organization_id=team)):
+        async with database.app() as session:
+            await MemberService(session).leave(team, bob.id)
+            await session.commit()
+    assert await _kept(database) == {with_carol}
+
+
+async def test_a_kept_conversation_goes_when_its_last_reader_is_removed(client, database) -> None:
+    from app.services.member import MemberService
+
+    _, bob, _, dan, team, _, with_carol, _ = await _kept_conversations(database)
+    with acting_as(Principal(user_id=dan.id, organization_id=team)):
+        async with database.app() as session:
+            await MemberService(session).remove(team, bob.id, dan.id)
+            await session.commit()
+    assert await _kept(database) == {with_carol}
+
+
+async def test_a_kept_conversation_goes_when_its_last_reader_gives_the_share_up(client, database) -> None:
+    from app.services.conversation_share import ConversationShareService
+
+    _, bob, _, _, team, _, with_carol, share = await _kept_conversations(database)
+    with acting_as(Principal(user_id=bob.id, organization_id=team)):
+        async with database.app() as session:
+            await ConversationShareService(session).revoke_share(share, bob.id)
+            await session.commit()
+    assert await _kept(database) == {with_carol}
+
+
+async def test_kept_conversations_go_with_the_organization_of_their_last_member(client, database) -> None:
+    """Bob, the last member of Team, is purged: Team goes, and the conversation Ada (purged
+    before) kept for him goes with it, not left without author nor organization."""
+    ada = await _user(database, "ada@example.com")
+    bob = await _user(database, "bob@example.com")
+    team = await _team(database, "Team", owner=bob.id, members={ada.id: "member"})
+    async with database.system() as s:
+        shared = await insert_row(s, "conversations", user_id=ada.id, organization_id=team, title="shared")
+        await insert_row(s, "conversation_shares", conversation_id=shared, shared_by=ada.id, shared_with=bob.id)
+        await s.commit()
+    for user in (ada, bob):
+        await account_deletion.request_deletion(user.id, actor_id=user.id)
+        await _make_due(database, user.id)
+        assert (await _purge(database)).purged == 1
+        if user is ada:
+            assert await _kept(database) == {shared}
+    assert await _rows(database, "SELECT id FROM conversations") == []
+    assert await _rows(database, "SELECT id FROM organizations WHERE id = :o", o=team) == []
+
+
+async def _as(database: SegregatedDatabase, user: Any, org: Any, action: Any) -> Any:
+    """Run ``action(session)`` in a request session of ``user`` in ``org``, committed."""
+    with acting_as(Principal(user_id=user.id, organization_id=org)):
+        async with database.app() as session:
+            result = await action(session)
+            await session.commit()
+            return result
+
+
+@pytest.mark.parametrize("permission", ["view", "edit"])
+async def test_a_kept_conversation_follows_its_shares_and_nobody_deletes_it(
+    client, database, permission: str
+) -> None:
+    """It has no owner: reading and writing follow the share, deleting is refused, never a
+    success that deletes nothing."""
+    from app.core.exceptions import AuthorizationError
+    from app.schemas.conversation import ConversationUpdate, MessageCreate
+    from app.services.conversation import ConversationService
+
+    ada = await _user(database, "ada@example.com")
+    bob = await _user(database, "bob@example.com")
+    team = await _team(database, "Team", owner=bob.id, members={ada.id: "member"})
+    async with database.system() as s:
+        kept = await insert_row(s, "conversations", user_id=ada.id, organization_id=team, title="kept")
+        await insert_row(s, "conversation_shares", conversation_id=kept, shared_by=ada.id, shared_with=bob.id,
+                         permission=permission)
+        await s.commit()
+    await account_deletion.request_deletion(ada.id, actor_id=ada.id)
+    await _make_due(database, ada.id)
+    assert (await _purge(database)).purged == 1
+
+    async def read(session: Any) -> Any:
+        return await ConversationService(session).get_conversation(kept, user_id=bob.id)
+
+    async def write(session: Any) -> Any:
+        return await ConversationService(session).add_message(kept, MessageCreate(role="user", content="hi"), user_id=bob.id)
+
+    async def rename(session: Any) -> Any:
+        return await ConversationService(session).update_conversation(kept, ConversationUpdate(title="x"), user_id=bob.id)
+
+    async def delete(session: Any) -> Any:
+        return await ConversationService(session).delete_conversation(kept, user_id=bob.id)
+
+    assert (await _as(database, bob, team, read)).id == kept
+    for change in (write, rename):
+        if permission == "edit":
+            await _as(database, bob, team, change)
+        else:
+            with pytest.raises(AuthorizationError):
+                await _as(database, bob, team, change)
+    with pytest.raises(AuthorizationError):
+        await _as(database, bob, team, delete)
+    titles = await _rows(database, "SELECT title FROM conversations WHERE id = :c", c=kept)
+    assert titles == [("x" if permission == "edit" else "kept",)]
+    messages = await _rows(database, "SELECT count(*) FROM messages WHERE conversation_id = :c", c=kept)
+    assert messages == [(1 if permission == "edit" else 0,)]
+
+
+# --- Concurrent purges and successors ------------------------------------------------------
+
+
+# How long the first purge waits for the second to queue behind its locks before failing.
+LOCK_WAIT_TIMEOUT = 10.0
+
+
+async def _purging_together(database: SegregatedDatabase, first: Any, second: Any, monkeypatch: Any) -> None:
+    """Purge ``first`` and ``second`` at the same time on two connections. Once the first holds
+    the locks of its organizations, the second starts; the first goes on only when the database
+    shows the second waiting for a lock (a barrier, not a timing), and fails when it never does."""
+    import asyncio
+    import time
+
+    original = account_deletion_repo.sole_member_organizations
+    locked = asyncio.Event()
+
+    async def second_waiting() -> bool:
+        async with database.system() as probe:
+            waiting = await probe.scalar(text(
+                "SELECT count(*) FROM pg_stat_activity"
+                " WHERE datname = current_database() AND wait_event_type = 'Lock'"
+            ))
+            return bool(waiting)
+
+    async def barrier(db: Any, user_id: Any) -> Any:
+        result = await original(db, user_id)
+        if user_id == first.id:
+            locked.set()
+            deadline = time.monotonic() + LOCK_WAIT_TIMEOUT
+            while not await second_waiting():
+                assert time.monotonic() < deadline, "the second purge never waited for the first one's locks"
+                await asyncio.sleep(0.05)
+        return result
+
+    monkeypatch.setattr(account_deletion_repo, "sole_member_organizations", barrier)
+    for user in (first, second):
+        await account_deletion.request_deletion(user.id, actor_id=user.id)
+        await _make_due(database, user.id)
+
+    async def then_second() -> Any:
+        await locked.wait()
+        return await _purge(database, ids=[second.id])
+
+    reports = await asyncio.gather(_purge(database, ids=[first.id]), then_second())
+    assert [report.purged for report in reports] == [1, 1]
+
+
+async def test_two_owners_purged_together_leave_their_team_an_owner(client, database, monkeypatch) -> None:
+    ada = await _user(database, "ada@example.com")
+    bob = await _user(database, "bob@example.com")
+    carol = await _user(database, "carol@example.com")
+    team = await _team(database, "Team", owner=ada.id, members={bob.id: "member", carol.id: "member"})
+    await _execute(database, "UPDATE organization_members SET role = 'owner' WHERE user_id = :u", u=bob.id)
+
+    await _purging_together(database, ada, bob, monkeypatch)
+
+    assert await _rows(database, "SELECT user_id, role FROM organization_members WHERE organization_id = :o", o=team) == [
+        (carol.id, "owner")
+    ]
+
+
+async def test_the_last_two_members_purged_together_take_their_team_with_them(client, database, monkeypatch) -> None:
+    ada = await _user(database, "ada@example.com")
+    bob = await _user(database, "bob@example.com")
+    team = await _team(database, "Team", owner=ada.id, members={bob.id: "owner"})
+
+    await _purging_together(database, ada, bob, monkeypatch)
+
+    assert await _rows(database, "SELECT id FROM organizations WHERE id = :o", o=team) == []
+
+
+async def test_the_successor_is_an_active_member_not_scheduled_for_deletion(client, database) -> None:
+    ada = await _user(database, "ada@example.com")
+    old_admin = await _user(database, "old@example.com")
+    leaving = await _user(database, "leaving@example.com")
+    member = await _user(database, "member@example.com")
+    team = await _team(database, "Team", owner=ada.id)
+    await account_deletion.request_deletion(ada.id, actor_id=ada.id)
+    await account_deletion.request_deletion(leaving.id, actor_id=leaving.id)
+    async with database.system() as s:
+        for offset, (user, role) in enumerate(((old_admin, "admin"), (leaving, "admin"), (member, "member"))):
+            await insert_row(s, "organization_members", organization_id=team, user_id=user.id, role=role,
+                             joined_at=datetime.now(UTC) - timedelta(days=10 - offset))
+        await s.commit()
+    await _execute(database, "UPDATE users SET is_active = false WHERE id = :u", u=old_admin.id)
+    # Active again by other means, still scheduled: passed over all the same.
+    await _execute(database, "UPDATE users SET is_active = true WHERE id = :u", u=leaving.id)
+    await _make_due(database, ada.id)
+
+    assert (await _purge(database, ids=[ada.id])).purged == 1
+
+    owners = await _rows(database, "SELECT user_id FROM organization_members WHERE organization_id = :o AND role = 'owner'", o=team)
+    assert owners == [(member.id,)], "the deactivated and the scheduled admins are passed over"
+
+
+# --- Audit in pages, vectors still in use, impersonation ------------------------------------
+
+
+async def test_the_audit_is_pseudonymised_a_page_at_a_time(client, database, monkeypatch) -> None:
+    import time
+
+    ada = await _user(database, "ada@example.com")
+    async with database.system() as s:
+        entries = [await insert_row(s, "app_admin_audit_logs", actor_user_id=ada.id, action=f"a{n}") for n in range(5)]
+        await s.commit()
+    monkeypatch.setattr(account_deletion, "AUDIT_PAGE_SIZE", 2)
+    pages: list[int] = []
+    original = account_deletion_repo.audit_entries_naming
+
+    async def counted(*args: Any, **kwargs: Any) -> Any:
+        found = await original(*args, **kwargs)
+        pages.append(len(found))
+        return found
+
+    monkeypatch.setattr(account_deletion_repo, "audit_entries_naming", counted)
+    assert not await account_deletion._pseudonymise_audit(database.system, ada.id, ada.email, time.monotonic() - 1)
+    assert pages == [], "no page once the time is up"
+    assert await account_deletion._pseudonymise_audit(database.system, ada.id, ada.email, time.monotonic() + 60)
+
+    assert pages == [2, 2, 1]
+    alias = account_deletion.pseudonym(ada.id)
+    actors = await _rows(database, "SELECT actor_user_id FROM app_admin_audit_logs WHERE id = ANY(:ids)", ids=entries)
+    assert actors == [(alias,)] * 5
+
+
+async def test_a_purge_that_runs_out_of_time_in_the_audit_stops_and_resumes(client, database, monkeypatch) -> None:
+    ada = await _user(database, "ada@example.com")
+    await account_deletion.request_deletion(ada.id, actor_id=ada.id)
+    await _make_due(database, ada.id)
+    monkeypatch.setattr(account_deletion, "_pseudonymise_audit", AsyncMock(return_value=False))
+
+    assert (await _purge(database)).purged == 0
+    stored = await _reload(database, ada.id)
+    assert stored is not None and stored.purge_started_at is not None
+    monkeypatch.undo()
+    assert (await _purge(database)).purged == 1
+
+
+async def test_a_deletion_is_cancelled_until_its_purge_starts(client, database, monkeypatch) -> None:
+    """The purge rewrites the audit entries of the account for good: once it has started, the
+    account does not come back half pseudonymised."""
+    root = await _admin(database)
+    ada = await _user(database, "ada@example.com")
+    bob = await _user(database, "bob@example.com")
+    for user in (ada, bob):
+        await account_deletion.request_deletion(user.id, actor_id=user.id)
+        await _make_due(database, user.id)
+    # Bob's purge starts and runs out of time in the audit pages.
+    monkeypatch.setattr(account_deletion, "_pseudonymise_audit", AsyncMock(return_value=False))
+    assert (await _purge(database, ids=[bob.id])).purged == 0
+
+    refused = await client.delete(f"{API}/admin/users/{bob.id}/deletion", headers=_bearer(root))
+    accepted = await client.delete(f"{API}/admin/users/{ada.id}/deletion", headers=_bearer(root))
+
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["details"]["reason"] == account_deletion.PURGE_STARTED
+    stored = await _reload(database, bob.id)
+    assert stored is not None and not stored.is_active and stored.deletion_requested_at is not None
+    assert accepted.status_code == 200, accepted.text
+{%- if enable_rag %}
+
+
+async def test_vectors_a_knowledge_base_uses_again_are_left_alone(client, database) -> None:
+    ada = await _user(database, "ada@example.com")
+    async with database.system() as s:
+        await insert_row(s, "knowledge_bases", scope="personal", owner_user_id=ada.id, name="mine", collection_name="kb_ada")
+        await s.commit()
+    await account_deletion.request_deletion(ada.id, actor_id=ada.id)
+    await _make_due(database, ada.id)
+    assert (await _purge(database)).purged == 1
+    # A new knowledge base takes the name before the worker delivers the event.
+    async with database.system() as s:
+        await insert_row(s, "knowledge_bases", scope="app", name="new", collection_name="kb_ada")
+        await s.commit()
+    store = FakeVectorStore({"kb_ada"})
+    events = [e for (e,) in await _rows(database, "SELECT id FROM outbox_events WHERE kind LIKE 'vector_store.%'")]
+    with patch("app.services.vector_cleanup.build_vector_store", return_value=store):
+        report = await outbox.drain(database.system, ids=events)
+
+    assert (report.delivered, report.discarded) == (0, 1)
+    assert store.dropped == [] and store.collections == {"kb_ada"}
+{%- endif %}
+
+
+async def test_an_account_scheduled_for_deletion_cannot_be_impersonated(client, database) -> None:
+    root = await _admin(database)
+    ada = await _user(database, "ada@example.com")
+    await account_deletion.request_deletion(ada.id, actor_id=ada.id)
+
+    refused = await client.post(f"{API}/admin/users/{ada.id}/impersonate", headers=_bearer(root))
+
+    assert refused.status_code == 409, refused.text
+    assert "access_token" not in refused.text
+
+
+# --- API keys of a scheduled account --------------------------------------------------------
+
+
+async def test_the_api_keys_of_a_scheduled_account_are_suspended_until_the_cancellation(client, database) -> None:
+    from app.core.exceptions import AuthenticationError
+    from app.schemas.api_key import ApiKeyCreate
+    from app.services.api_key import ApiKeyService
+
+    ada = await _user(database, "ada@example.com")
+    bob = await _user(database, "bob@example.com")
+    team = await _team(database, "Team", owner=ada.id, members={bob.id: "owner"})
+    async with database.system() as db:
+        _, token = await ApiKeyService(db).create(
+            organization_id=team, user_id=ada.id, data=ApiKeyCreate(name="ci", scopes=["agent:run"])
+        )
+        _, bobs_token = await ApiKeyService(db).create(
+            organization_id=team, user_id=bob.id, data=ApiKeyCreate(name="bob", scopes=["agent:run"])
+        )
+        await db.commit()
+
+    async def authenticates(value: str) -> bool:
+        async with database.system() as db:
+            try:
+                await ApiKeyService(db).authenticate(value)
+            except AuthenticationError:
+                return False
+            await db.commit()
+            return True
+
+    assert await authenticates(token)
+    await account_deletion.request_deletion(ada.id, actor_id=ada.id)
+    assert not await authenticates(token)
+    assert await authenticates(bobs_token), "the keys of other members are not touched"
+    await account_deletion.cancel_deletion(ada.id, actor_id=bob.id)
+    assert await authenticates(token)
+
+
+async def test_with_no_grace_period_the_request_asks_for_the_purge_and_the_notice_is_still_sent(
+    client, database, mailbox, monkeypatch
+) -> None:
+    monkeypatch.setattr(settings, "ACCOUNT_DELETION_GRACE_DAYS", 0)
+    ada = await _user(database, "ada@example.com")
+    asked: list[Any] = []
+
+    async def broker_down(ids: Any) -> None:
+        """The delivery request is lost: the notice waits for the scheduled drain."""
+
+    async def worker(ids: Any) -> None:
+        asked.append(list(ids))
+        await _purge(database, ids=ids)
+
+    monkeypatch.setattr(outbox, "request_delivery", broker_down)
+    monkeypatch.setattr(account_deletion, "request_purge", worker)
+    answer = await _delete_me(client, ada)
+
+    assert answer.status_code == 202, answer.text
+    assert answer.json()["purge_after"] == answer.json()["requested_at"]
+    assert asked == [[ada.id]]
+    assert await _reload(database, ada.id) is None
+    mailbox.send_account_deletion_scheduled.assert_not_awaited()
+    # The pending notice survived the purge and is delivered by the scheduled drain.
+    report = await outbox.drain(database.system)
+    assert report.delivered == 1
+    mailbox.send_account_deletion_scheduled.assert_awaited_once()
+    assert mailbox.send_account_deletion_scheduled.await_args.kwargs["to"] == "ada@example.com"
+
+
+async def test_a_grace_period_keeps_the_purge_for_the_schedule(client, database, monkeypatch) -> None:
+    ada = await _user(database, "ada@example.com")
+    asked = AsyncMock()
+    monkeypatch.setattr(account_deletion, "request_purge", asked)
+    assert (await _delete_me(client, ada)).status_code == 202
+    asked.assert_not_awaited()
+
+
+# --- Pseudonyms ---------------------------------------------------------------------------
+
+
+def test_a_pseudonym_is_one_per_person_and_depends_on_the_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    first, second = uuid.uuid4(), uuid.uuid4()
+    monkeypatch.setattr(settings, "AUDIT_PSEUDONYM_KEY", secrets.token_hex(32))
+    alias = account_deletion.pseudonym(first)
+    assert alias == account_deletion.pseudonym(first)
+    assert alias not in (first, account_deletion.pseudonym(second))
+    assert (alias.version, alias.variant) == (8, uuid.RFC_4122)
+    monkeypatch.setattr(settings, "AUDIT_PSEUDONYM_KEY", secrets.token_hex(32))
+    assert account_deletion.pseudonym(first) != alias
+{%- endif %}

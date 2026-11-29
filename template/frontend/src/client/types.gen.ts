@@ -22,6 +22,35 @@ export type AccountDeletion = {
 };
 
 /**
+ * AccountDeletionScheduled
+ *
+ * Keelstone: the answer to a deletion request (202). The account is deactivated now and
+ * purged after the grace period; until then an administrator can cancel the deletion.
+ */
+export type AccountDeletionScheduled = {
+    /**
+     * Status
+     */
+    status?: 'scheduled';
+    /**
+     * User Id
+     */
+    user_id: string;
+    /**
+     * Requested At
+     *
+     * When the deletion was requested.
+     */
+    requested_at: string;
+    /**
+     * Purge After
+     *
+     * From this time the account and its data are purged (by the next run of the worker).
+     */
+    purge_after: string;
+};
+
+/**
  * AdminConversationList
  *
  * Paginated list of conversations for admin.
@@ -638,6 +667,10 @@ export type ConversationRead = {
      */
     organization_id?: string | null;
     /**
+     * Author Deleted
+     */
+    author_deleted?: boolean;
+    /**
      * Is Archived
      */
     is_archived?: boolean;
@@ -683,6 +716,10 @@ export type ConversationReadWithMessages = {
      * Organization Id
      */
     organization_id?: string | null;
+    /**
+     * Author Deleted
+     */
+    author_deleted?: boolean;
     /**
      * Is Archived
      */
@@ -759,8 +796,10 @@ export type ConversationShareRead = {
     conversation_id: string;
     /**
      * Shared By
+     *
+     * User who shared it; null once their account is deleted
      */
-    shared_by: string;
+    shared_by?: string | null;
     /**
      * Shared With
      */
@@ -845,6 +884,10 @@ export type ConversationWithLatestMessage = {
      * Organization Id
      */
     organization_id?: string | null;
+    /**
+     * Author Deleted
+     */
+    author_deleted?: boolean;
     /**
      * Is Archived
      */
@@ -2855,6 +2898,10 @@ export type UserMe = {
      */
     locale?: string | null;
     /**
+     * Deletion Requested At
+     */
+    deletion_requested_at?: string | null;
+    /**
      * Has Password
      *
      * The account has a password (accounts of single sign-on only have none).
@@ -2905,6 +2952,10 @@ export type UserRead = {
      * Locale
      */
     locale?: string | null;
+    /**
+     * Deletion Requested At
+     */
+    deletion_requested_at?: string | null;
 };
 
 /**
@@ -3507,6 +3558,10 @@ export type usersDeleteCurrentUserData = {
 
 export type usersDeleteCurrentUserErrors = {
     /**
+     * The account is an administrator's, is deactivated, or is the only owner of organizations with other members (details.reason).
+     */
+    409: unknown;
+    /**
      * Validation Error
      */
     422: HTTPValidationError;
@@ -3518,7 +3573,7 @@ export type usersDeleteCurrentUserResponses = {
     /**
      * Successful Response
      */
-    204: void;
+    202: AccountDeletionScheduled;
 };
 
 export type usersDeleteCurrentUserResponse = usersDeleteCurrentUserResponses[keyof usersDeleteCurrentUserResponses];
@@ -3731,7 +3786,10 @@ export type usersGetAvatarResponses = {
 };
 
 export type usersDeleteUserByIdData = {
-    body?: never;
+    /**
+     * Body
+     */
+    body?: AccountDeletion | null;
     path: {
         /**
          * User Id
@@ -3744,6 +3802,10 @@ export type usersDeleteUserByIdData = {
 
 export type usersDeleteUserByIdErrors = {
     /**
+     * The account is an administrator's, is deactivated, or is the only owner of organizations with other members (details.reason).
+     */
+    409: unknown;
+    /**
      * Validation Error
      */
     422: HTTPValidationError;
@@ -3755,7 +3817,7 @@ export type usersDeleteUserByIdResponses = {
     /**
      * Successful Response
      */
-    204: void;
+    202: AccountDeletionScheduled;
 };
 
 export type usersDeleteUserByIdResponse = usersDeleteUserByIdResponses[keyof usersDeleteUserByIdResponses];
@@ -5765,7 +5827,10 @@ export type adminUsersListUsersResponses = {
 export type adminUsersListUsersResponse = adminUsersListUsersResponses[keyof adminUsersListUsersResponses];
 
 export type adminUsersDeleteUserData = {
-    body?: never;
+    /**
+     * Body
+     */
+    body?: AccountDeletion | null;
     path: {
         /**
          * User Id
@@ -5778,6 +5843,10 @@ export type adminUsersDeleteUserData = {
 
 export type adminUsersDeleteUserErrors = {
     /**
+     * The account is an administrator's, is deactivated, or is the only owner of organizations with other members (details.reason).
+     */
+    409: unknown;
+    /**
      * Validation Error
      */
     422: HTTPValidationError;
@@ -5789,7 +5858,7 @@ export type adminUsersDeleteUserResponses = {
     /**
      * Successful Response
      */
-    204: void;
+    202: AccountDeletionScheduled;
 };
 
 export type adminUsersDeleteUserResponse = adminUsersDeleteUserResponses[keyof adminUsersDeleteUserResponses];
@@ -5853,6 +5922,36 @@ export type adminUsersUpdateUserResponses = {
 };
 
 export type adminUsersUpdateUserResponse = adminUsersUpdateUserResponses[keyof adminUsersUpdateUserResponses];
+
+export type adminUsersCancelUserDeletionData = {
+    body?: never;
+    path: {
+        /**
+         * User Id
+         */
+        user_id: string;
+    };
+    query?: never;
+    url: '/api/v1/admin/users/{user_id}/deletion';
+};
+
+export type adminUsersCancelUserDeletionErrors = {
+    /**
+     * Validation Error
+     */
+    422: HTTPValidationError;
+};
+
+export type adminUsersCancelUserDeletionError = adminUsersCancelUserDeletionErrors[keyof adminUsersCancelUserDeletionErrors];
+
+export type adminUsersCancelUserDeletionResponses = {
+    /**
+     * Successful Response
+     */
+    200: UserRead;
+};
+
+export type adminUsersCancelUserDeletionResponse = adminUsersCancelUserDeletionResponses[keyof adminUsersCancelUserDeletionResponses];
 
 export type adminUsersImpersonateUserData = {
     body?: never;

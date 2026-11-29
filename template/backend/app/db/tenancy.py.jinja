@@ -28,7 +28,9 @@ The rules (``POLICIES``) mirror the application's access model:
   them with, also from the organization's owners and admins (they get aggregates only,
   through the system session);
 * organization data (organization stored objects included) is visible to the organization's
-  members, and to its API keys;
+  members, and to its API keys; a conversation without an author belongs to the API keys of its
+  organization, unless its author's account was deleted (``author_deleted``: kept only for the
+  members it was shared with, app/services/account_deletion.py);
 * managing API keys, members and invitations needs the owner or admin role, in the database too;
 * an organization's knowledge bases, documents and sync sources are changed by its owners,
   admins and members (``ORG_WRITER_ROLES``); viewers read them. The application's knowledge
@@ -101,6 +103,9 @@ class Policy:
     command: str  # ALL, SELECT, INSERT, UPDATE, DELETE
     using: str | None = None
     check: str | None = None
+    # Columns the rule reads that a later migration adds: the migrations that run before it
+    # skip the policy, and the one that adds the columns applies it (k0012 for author_deleted).
+    requires: tuple[str, ...] = ()
 
 
 def _all(rule: str) -> list[Policy]:
@@ -236,18 +241,19 @@ POLICIES: dict[str, list[Policy]] = {
     "invitations": _all(_ORG_ADMIN),
     "api_keys": _all(_ORG_ADMIN),
     "conversations": [
-        Policy(
-            "SELECT",
-            using=f"user_id = {ME} OR {S}.conversation_access(id) IS NOT NULL"
-            f" OR (user_id IS NULL AND {S}.is_service() AND {S}.in_organization(organization_id))",
-        ),
+        # Keelstone: conversation_access is the one rule of who reads a conversation, the API
+        # keys of its organization included (a conversation without an author is theirs unless
+        # its author's account was deleted: author_deleted).
+        Policy("SELECT", using=f"user_id = {ME} OR {S}.conversation_access(id) IS NOT NULL"),
         # A public demo is shown to anonymous visitors: only the platform administration marks
         # one (system session), so a conversation is never created as one.
+        # Keelstone: nor as a conversation kept after its author's deletion (author_deleted).
         Policy(
             "INSERT",
-            check=f"NOT is_demo AND ("
+            check=f"NOT is_demo AND NOT author_deleted AND ("
             f"(user_id = {ME} AND (organization_id IS NULL OR {S}.in_organization(organization_id)))"
             f" OR (user_id IS NULL AND {S}.is_service() AND {S}.in_organization(organization_id)))",
+            requires=("author_deleted",),
         ),
         Policy(
             "UPDATE",
@@ -377,9 +383,9 @@ FROZEN_COLUMNS: dict[str, tuple[str, ...]] = {
     # confirmation link, which runs in a system session (UserService.confirm_email_change).
     "users": (
         "role", "is_app_admin", "is_active", "oauth_provider", "oauth_id", "external_user_id",
-        "email", "email_verified",
+        "email", "email_verified", "deletion_requested_at", "purge_started_at",
     ),
-    "conversations": ("user_id", "organization_id", "is_demo"),
+    "conversations": ("user_id", "organization_id", "is_demo", "author_deleted"),
     "conversation_shares": ("shared_by",),
     "organization_members": ("organization_id", "user_id"),
     "stored_objects": (
@@ -399,6 +405,15 @@ NON_DECREASING_COLUMNS: dict[str, tuple[str, ...]] = {
 }
 
 
+def definer_clause(schema: str, volatility: str = "STABLE") -> str:
+    """The clause of every SECURITY DEFINER function: it runs as the owner, so its search path
+    names the schemas it reads, with ``pg_temp`` last. Left implicit, ``pg_temp`` comes first,
+    and a temporary table of the application login named like a table of the schema (for
+    example ``organization_members``) would be read in its place, with the owner's rights.
+    Keelstone (issue #13 review): the path had no ``pg_temp``."""
+    return f'LANGUAGE sql {volatility} SECURITY DEFINER SET search_path = pg_catalog, "{schema}", pg_temp'
+
+
 def _functions(schema: str) -> list[str]:
     """Functions the policies use. SECURITY DEFINER ones run as the owner, so they read the
     membership and share tables without recursing into those tables' own policies."""
@@ -406,7 +421,7 @@ def _functions(schema: str) -> list[str]:
         "SELECT EXISTS (SELECT 1 FROM organization_members m"
         f" WHERE m.organization_id = org AND m.user_id = {S}.current_user_id())"
     )
-    definer = f'LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, "{schema}"'
+    definer = definer_clause(schema)
     statements = [
         f'CREATE SCHEMA IF NOT EXISTS "{S}"',
         f"""CREATE OR REPLACE FUNCTION {S}.current_user_id() RETURNS uuid LANGUAGE sql STABLE AS
@@ -442,17 +457,34 @@ def _functions(schema: str) -> list[str]:
         f"""CREATE OR REPLACE FUNCTION {S}.knowledge_base_collection(name text) RETURNS boolean {definer} AS
             $$ SELECT EXISTS (SELECT 1 FROM knowledge_bases k WHERE k.collection_name = name) $$""",
 {%- endif %}
-        # 'owner', 'edit', 'view' or NULL: how the acting user may use a conversation.
+        # 'owner', 'edit', 'view' or NULL: how the acting user may use a conversation. A
+        # conversation without an author belongs to the API keys of its organization, unless its
+        # author's account was deleted (kept for the members it was shared with, k0012).
         f"""CREATE OR REPLACE FUNCTION {S}.conversation_access(conv uuid) RETURNS text {definer} AS
             $$ SELECT CASE
                 WHEN c.user_id IS NOT NULL AND c.user_id = {S}.current_user_id() THEN 'owner'
-                WHEN c.user_id IS NULL AND {S}.is_service()
+                WHEN c.user_id IS NULL AND NOT c.author_deleted AND {S}.is_service()
                     AND c.organization_id = {S}.current_organization_id() THEN 'owner'
                 ELSE (SELECT s.permission::text FROM conversation_shares s
                       WHERE s.conversation_id = c.id AND s.shared_with = {S}.current_user_id()
                       ORDER BY (s.permission::text = 'edit') DESC LIMIT 1)
                END
                FROM conversations c WHERE c.id = conv $$""",
+        # Keelstone: deletes the conversations kept after their author's deletion that no member of
+        # their organization may read any more (no share to a member): the last reader was
+        # purged, left, was removed or gave the share up (app/repositories/conversation.py,
+        # drop_unread_kept_conversations). Callable by the application login so that the
+        # change that removes the last reader does it in its own transaction; it deletes only
+        # rows nobody can read.
+        f"""CREATE OR REPLACE FUNCTION {S}.drop_unread_kept_conversations() RETURNS integer
+            {definer_clause(schema, "VOLATILE")} AS
+            $$ WITH gone AS (
+                DELETE FROM conversations c WHERE c.author_deleted AND NOT EXISTS (
+                    SELECT 1 FROM conversation_shares s JOIN organization_members m
+                      ON m.user_id = s.shared_with AND m.organization_id = c.organization_id
+                    WHERE s.conversation_id = c.id)
+                RETURNING 1)
+               SELECT count(*)::integer FROM gone $$""",
         # Trigger of NON_DECREASING_COLUMNS; the column is the trigger's argument.
         f"""CREATE OR REPLACE FUNCTION {S}.refuse_decrease() RETURNS trigger LANGUAGE plpgsql AS
             $$ BEGIN
@@ -613,7 +645,7 @@ def table_statements(table: str, schema: str = "public") -> list[str]:
             clause += f" USING ({policy.using})"
         if policy.check:
             clause += f" WITH CHECK ({policy.check})"
-        statements.append(_resolve(clause, schema))
+        statements.append(_when_columns_exist(table, policy.requires, _resolve(clause, schema), schema))
     if frozen := FROZEN_COLUMNS.get(table):
         statements += _column_statements(table, frozen, schema)
     if hidden := HIDDEN_COLUMNS.get(table):
@@ -621,6 +653,22 @@ def table_statements(table: str, schema: str = "public") -> list[str]:
     for column in NON_DECREASING_COLUMNS.get(table, ()):
         statements.append(_non_decreasing_statement(table, column, schema))
     return statements
+
+
+def _when_columns_exist(table: str, columns: tuple[str, ...], statement: str, schema: str) -> str:
+    """``statement``, run only once ``columns`` of ``table`` exist (a policy that reads a column a
+    later migration adds)."""
+    if not columns:
+        return statement
+    names = ", ".join(f"'{column}'" for column in columns)
+    return f"""
+        DO $$ BEGIN
+            IF (SELECT count(*) FROM information_schema.columns WHERE table_schema = '{schema}'
+                AND table_name = '{table}' AND column_name IN ({names})) = {len(columns)} THEN
+                EXECUTE $statement${statement}$statement$;
+            END IF;
+        END $$
+        """
 
 
 def _non_decreasing_statement(table: str, column: str, schema: str) -> str:

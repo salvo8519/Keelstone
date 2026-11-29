@@ -20,15 +20,13 @@ import {
 } from "@/components/ui/table"
 import useCustomToast from "@/hooks/useCustomToast"
 import { N_, t } from "@/i18n"
+import { formatDateTime } from "@/lib/dates"
 import { handleError } from "@/utils"
 
 export const Route = createFileRoute("/_layout/api-keys")({
   component: ApiKeys,
   head: () => ({ meta: [{ title: t("API keys") }] }),
 })
-
-const formatDate = (value?: string | null) =>
-  value ? new Date(value).toLocaleString() : "-"
 
 function status(key: ApiKeyRead) {
   const now = Date.now()
@@ -107,8 +105,8 @@ function ApiKeys() {
                   <TableCell className="font-medium">{key.name}</TableCell>
                   <TableCell className="font-mono">{key.prefix}</TableCell>
                   <TableCell>{key.scopes.join(", ")}</TableCell>
-                  <TableCell>{formatDate(key.last_used_at)}</TableCell>
-                  <TableCell>{formatDate(key.expires_at)}</TableCell>
+                  <TableCell>{formatDateTime(key.last_used_at)}</TableCell>
+                  <TableCell>{formatDateTime(key.expires_at)}</TableCell>
                   <TableCell>
                     <Badge
                       variant={state === "Active" ? "default" : "secondary"}

@@ -475,13 +475,22 @@ def _delete_me(client: AsyncClient, headers: dict[str, str], **proof: Any) -> An
 
 @pytest.fixture
 def deletions(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
-    """The deletions the route asks for. What a deletion removes is not the subject here: these
-    tests check who may ask for one."""
+    """The deletions the route asks for. What a deletion does is not the subject here
+    (tests/test_account_deletion_postgres.py): these tests check who may ask for one."""
+    from datetime import UTC, datetime
+
+    from app.services.account_deletion import DeletionSchedule
     from app.services.user import UserService
 
-    deleted = AsyncMock()
-    monkeypatch.setattr(UserService, "delete", deleted)
-    return deleted
+    requested = AsyncMock()
+
+    async def scheduled(self: UserService, user_id: Any, **kwargs: Any) -> DeletionSchedule:
+        await requested(user_id, **kwargs)
+        now = datetime.now(UTC)
+        return DeletionSchedule(user_id, now, now)
+
+    monkeypatch.setattr(UserService, "request_deletion", scheduled)
+    return requested
 
 
 @pytest.mark.parametrize("proof", [{}, {"current_password": None}, {"current_password": "wrong-password-1"}])
@@ -494,8 +503,8 @@ async def test_deleting_the_account_needs_the_current_password(client, database,
     assert refused.status_code == 400, refused.text
     deletions.assert_not_awaited()
     accepted = await _delete_me(client, _bearer(ada), current_password=PASSWORD)
-    assert accepted.status_code == 204, accepted.text
-    deletions.assert_awaited_once_with(ada.id)
+    assert accepted.status_code == 202, accepted.text
+    assert deletions.await_args.args == (ada.id,)
 
 
 async def test_deleting_an_account_without_a_password_needs_a_recent_sign_in(client, database, deletions) -> None:
@@ -510,8 +519,8 @@ async def test_deleting_an_account_without_a_password_needs_a_recent_sign_in(cli
     deletions.assert_not_awaited()
 
     fresh = await _delete_me(client, _access_signed_in(sso, 10))
-    assert fresh.status_code == 204, fresh.text
-    deletions.assert_awaited_once_with(sso.id)
+    assert fresh.status_code == 202, fresh.text
+    assert deletions.await_args.args == (sso.id,)
 {%- if enable_rate_limiting %}
 
 

@@ -213,7 +213,9 @@ async def test_the_refresh_limit_is_per_user(client: AsyncClient, users, user) -
 
 async def test_an_impersonation_token_names_the_administrator(client: AsyncClient, user) -> None:
     admin = _user(email="root@example.com", role="admin", is_app_admin=True)
-    service = MagicMock(get_by_id=AsyncMock(return_value=user))
+    # Keelstone (issue #13): the target is checked by impersonation_target (not scheduled for
+    # deletion; tests/test_account_deletion_postgres.py).
+    service = MagicMock(impersonation_target=AsyncMock(return_value=user))
     db = MagicMock(execute=AsyncMock())
     checker = deps.CurrentAdmin.__metadata__[0].dependency
     app.dependency_overrides[checker] = lambda: admin

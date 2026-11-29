@@ -38,7 +38,13 @@ from app.core.exceptions import AuthenticationError, NotFoundError, StoreUnavail
 from app.api.exception_handlers import app_exception_handler
 {%- endif %}
 from app.core.revoked_tokens import is_revoked, revoke, rotate
-from app.core.security import REFRESH, SessionClaims, issue_session_tokens, read_session_token
+from app.core.security import (
+    REFRESH,
+    SessionClaims,
+    ensure_can_sign_in,
+    issue_session_tokens,
+    read_session_token,
+)
 {%- endif %}
 {%- if enable_email and not use_delegated_auth %}
 from app.schemas.password_reset import (
@@ -176,8 +182,7 @@ async def _refreshing_user(
         user = await user_service.get_by_id(claims.user_id)
     except NotFoundError:
         raise AuthenticationError(message=INVALID_REFRESH) from None
-    if not user.is_active:
-        raise AuthenticationError(message="User account is disabled")
+    ensure_can_sign_in(user)
     if not claims.is_current_for(user) or await is_revoked(redis, claims):
         raise AuthenticationError(message=INVALID_REFRESH)
     if not await rotate(redis, claims):

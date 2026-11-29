@@ -1,6 +1,6 @@
 ---
 source: concepts/outbox.md
-source_hash: 91f1b3cef216
+source_hash: 03ae3ca79362
 ---
 # Outbox transazionale
 
@@ -167,6 +167,7 @@ un'anteprima del testo, nei log; staging e produzione rifiutano quel provider al
 
 `app/services/account_emails.py` è l'esempio da seguire.
 
-L'eliminazione di un account (issue #13) scriverà il suo evento nella stessa transazione di
-sistema dell'eliminazione, e deciderà lì che cosa accade agli eventi in attesa dell'account
-eliminato.
+L'eliminazione di un account scrive il suo avviso nella transazione della richiesta. La
+cancellazione definitiva elimina gli eventi dell'account, compresi quelli conclusi e quelli
+abbandonati, tranne l'avviso dell'eliminazione ancora in attesa, che viene comunque inviato
+([Ciclo di vita dei dati](data-lifecycle.md)).

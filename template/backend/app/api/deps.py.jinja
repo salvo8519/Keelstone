@@ -282,7 +282,7 @@ BillingSvc = Annotated[BillingService, Depends(get_billing_service)]
 {%- if use_jwt %}
 from app.core.exceptions import AuthenticationError, AuthorizationError, NotFoundError
 from app.core.logging import acting_admin_var
-from app.core.security import ACCESS, SessionClaims, read_session_token
+from app.core.security import ACCESS, SessionClaims, ensure_can_sign_in, read_session_token
 from app.db.models.user import User, UserRole
 from app.core.session_cookies import ACCESS_COOKIE, require_trusted_origin, trusted_origin
 
@@ -370,8 +370,7 @@ async def get_current_user(
         user = await user_service.get_by_id(claims.user_id)
     except NotFoundError:
         raise AuthenticationError(message="Invalid or expired token") from None
-    if not user.is_active:
-        raise AuthenticationError(message="User account is disabled")
+    ensure_can_sign_in(user)
     # Keelstone: a token of an earlier session version was ended (password change, sign-out
     # from every device; app/core/security.py).
     if not claims.is_current_for(user):

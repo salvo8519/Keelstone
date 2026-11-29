@@ -14,6 +14,7 @@ from pwdlib.hashers.argon2 import Argon2Hasher
 from pwdlib.hashers.bcrypt import BcryptHasher
 
 from app.core.config import settings
+from app.core.exceptions import AuthenticationError
 
 {%- if use_delegated_auth %}
 
@@ -208,6 +209,35 @@ class SessionClaims:
     def is_current_for(self, user: Any) -> bool:
         """The token belongs to an active user's current session."""
         return bool(user.is_active) and self.version == user.token_epoch
+
+
+# Keelstone: why an existing account may not sign in, as ``details.reason`` of the 401 and as the
+# ``error`` of the single sign-on redirect to the login page (the frontend translates it). One
+# rule for every way in: password, sign-in link, single sign-on and its code exchange, refresh.
+ACCOUNT_DISABLED = "account_disabled"
+DELETION_SCHEDULED = "deletion_scheduled"
+
+
+def sign_in_refusal(user: Any) -> str | None:
+    """The reason ``user`` may not sign in now, or None: its deletion scheduled (whatever its
+    active flag says: only a cancellation lifts it), or deactivated."""
+    if getattr(user, "deletion_requested_at", None) is not None:
+        return DELETION_SCHEDULED
+    if not user.is_active:
+        return ACCOUNT_DISABLED
+    return None
+
+
+def ensure_can_sign_in(user: Any) -> None:
+    """Raise the refusal of ``sign_in_refusal`` as a 401 that names its reason."""
+    reason = sign_in_refusal(user)
+    if reason == DELETION_SCHEDULED:
+        raise AuthenticationError(
+            message="This account is scheduled for deletion. An administrator can cancel the deletion.",
+            details={"reason": reason},
+        )
+    if reason is not None:
+        raise AuthenticationError(message="User account is disabled", details={"reason": reason})
 
 
 def read_session_token(token: str | None, token_type: str) -> SessionClaims | None:

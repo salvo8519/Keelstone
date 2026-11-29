@@ -1,0 +1,452 @@
+{%- if enable_teams and use_postgresql %}
+"""Deletion of an account in two phases: a request, then a purge (Keelstone).
+
+**Request** (``request_deletion``, the same path for the user and for a platform
+administrator). In one declared system session the account is deactivated, its session version
+is raised (every session ends), ``deletion_requested_at`` is set and the notice to its owner is
+written to the transactional outbox (``app/services/account_emails.py``): all of it is committed
+together or not at all. The answer is 202: the deletion is scheduled, not done. Signing in is
+refused meanwhile with the reason ``deletion_scheduled`` (``app/core/security.py``), and an
+administrator can cancel the request (``cancel_deletion``). A user who is the only owner of an
+organization with other members is refused (409, the organizations listed): the ownership is
+transferred first.
+
+**Purge** (``purge_due``, a scheduled worker job, ``app/worker/tasks/account_deletion_tasks.py``).
+Once ``ACCOUNT_DELETION_GRACE_DAYS`` have passed, each account is purged in a system session of
+its own, in batches. The transaction either removes everything below or nothing, so a crash
+leaves the account whole and the next run purges it. The vectors are deleted by the worker after
+the commit, through outbox events written in the transaction (app/services/vector_cleanup.py);
+avatar files are removed before it, and removing them again is harmless. Only inactive accounts
+whose deletion was requested are purged. With a grace period of 0 the request asks the worker for
+the purge after its commit (best effort; the schedule recovers it otherwise).
+
+A deactivated account is not scheduled (409): a cancellation reactivates the account, which must
+not undo an administrator's deactivation. While the deletion is scheduled the account cannot be
+reactivated other than by the cancellation (UserService.update), and the API keys it created are
+refused (ApiKeyService.authenticate).
+
+What the purge does:
+
+* organizations of which the user is the only member (the personal one included) are deleted
+  with their data: conversations, knowledge bases with their documents and vectors, API keys,
+  invitations, stored objects, integrations;
+* the user's private conversations are deleted; those shared with other members of an
+  organization that stays are kept without their author (``author_deleted``, shown as a deleted
+  user), and never become conversations of the organization's API keys (``app/db/tenancy.py``);
+  one whose last reader is gone (purged, left, removed, or the share revoked) is deleted then
+  (``drop_unread_kept_conversations``);
+* personal knowledge bases are deleted with their documents and vectors; the knowledge bases of
+  organizations that stay are kept;
+* chat files and personal stored objects go with the user (messages stay without the
+  attachment; the bytes are removed by the storage cleanup), and so do memberships, ratings,
+  slash commands and the avatar;
+* API keys created by the user and pending invitations they sent are deleted; the references in
+  rows that stay become NULL (creator of an organization, inviter, sharer);
+* the audit log keeps its entries: every occurrence of the user (actor, target, and the values of
+  the details that are the user's id or address) becomes one pseudonym per person
+  (``pseudonym``); pending invitations to the user's address are deleted, the others keep the
+  pseudonym instead of the address;
+* the outbox loses the events of the user, abandoned ones included, except the pending notice of
+  the deletion, which is still sent.
+
+Refresh tokens and rate-limit counters in Redis expire by themselves; the raised session version
+already refuses every token.
+"""
+
+import hashlib
+import hmac
+import logging
+import time
+import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any
+from uuid import UUID
+
+from fastapi import BackgroundTasks
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.audit import record_audit
+from app.core.config import settings
+from app.core.exceptions import ConflictError, NotFoundError
+from app.db.models.user import User, UserRole
+from app.db.session import SessionFactory, system_session
+from app.repositories import account_deletion_repo
+from app.services import account_emails, outbox
+from app.repositories import conversation_repo
+from app.services.file_storage import avatar_folder, remove_avatar
+{%- if enable_memory %}
+from app.services.user_memory import forget_user_memory
+{%- endif %}
+{%- if enable_rag %}
+from app.services import vector_cleanup
+{%- endif %}
+
+logger = logging.getLogger(__name__)
+
+# Accounts purged by one run at most; the next run continues.
+PURGE_BATCH_SIZE = 50
+# Audit entries pseudonymised per transaction.
+AUDIT_PAGE_SIZE = 500
+# A run stops taking accounts once this much time has passed, within the job timeout of every
+# backend (ARQ: 300 seconds).
+PURGE_TIME_BUDGET = timedelta(minutes=4)
+# Audit actions of the two phases.
+REQUESTED = "account.deletion_requested"
+CANCELLED = "account.deletion_cancelled"
+# Why the request is refused (details.reason of the 409).
+OWNERSHIP_TRANSFER_REQUIRED = "ownership_transfer_required"
+ACCOUNT_INACTIVE = "account_inactive"
+PURGE_STARTED = "purge_started"
+ADMINISTRATOR = "administrator"
+# Audit action of an ownership the purge moves to another member.
+OWNERSHIP_TRANSFERRED = "organization.ownership_transferred"
+# Domain of the pseudonyms (HMAC message prefix): a key used for something else one day cannot
+# produce the same values.
+_PSEUDONYM_DOMAIN = b"keelstone:account-pseudonym:"
+
+
+def grace_period() -> timedelta:
+    return timedelta(days=settings.ACCOUNT_DELETION_GRACE_DAYS)
+
+
+def pseudonym(user_id: UUID) -> UUID:
+    """The pseudonym of an account: a UUID (version 8, RFC 9562) derived with HMAC-SHA256 under
+    ``AUDIT_PSEUDONYM_KEY``. The same account always gets the same pseudonym, so the records
+    that name it stay linkable; without the key it cannot be traced back to the account."""
+    digest = hmac.new(
+        settings.AUDIT_PSEUDONYM_KEY.encode(), _PSEUDONYM_DOMAIN + user_id.bytes, hashlib.sha256
+    ).digest()
+    value = int.from_bytes(digest[:16], "big")
+    value = (value & ~(0xF << 76)) | (0x8 << 76)  # version 8
+    value = (value & ~(0x3 << 62)) | (0x2 << 62)  # RFC 9562 variant
+    return uuid.UUID(int=value)
+
+
+@dataclass(frozen=True)
+class DeletionSchedule:
+    user_id: UUID
+    requested_at: datetime
+    purge_after: datetime
+
+
+def _schedule_of(user_id: UUID, requested_at: datetime) -> DeletionSchedule:
+    return DeletionSchedule(user_id, requested_at, requested_at + grace_period())
+
+
+async def request_deletion(
+    user_id: UUID,
+    *,
+    actor_id: UUID,
+    ip_address: str | None = None,
+    background: BackgroundTasks | None = None,
+) -> DeletionSchedule:
+    """Schedule the deletion of ``user_id``, asked by ``actor_id`` (the user, or an administrator).
+
+    A second request returns the schedule in force. The caller proved its identity or its role.
+
+    Raises:
+        NotFoundError: No such account.
+        ConflictError: The account is a platform administrator's (the role is removed first),
+            is deactivated, or is the only owner of organizations with other members (listed in
+            ``details.organizations``).
+    """
+    async with system_session("account deletion: request") as db:
+        user = await account_deletion_repo.lock_user(db, user_id)
+        if user is None:
+            raise NotFoundError(message="User not found", details={"user_id": str(user_id)})
+        # A platform administrator's account is deleted once the role is removed: the deletion
+        # of an administrator, by itself or by another, is never a side effect.
+        if user.is_app_admin or user.role == UserRole.ADMIN.value:
+            raise ConflictError(
+                message="Remove the administrator role before deleting this account",
+                details={"reason": ADMINISTRATOR},
+            )
+        if user.deletion_requested_at is not None:
+            return _schedule_of(user_id, user.deletion_requested_at)
+        # A cancellation reactivates the account: an account an administrator deactivated is
+        # reactivated first, so that cancelling cannot undo that decision.
+        if not user.is_active:
+            raise ConflictError(
+                message="A deactivated account cannot be scheduled for deletion: reactivate it first",
+                details={"reason": ACCOUNT_INACTIVE},
+            )
+        blocking = await account_deletion_repo.organizations_blocking_deletion(db, user_id)
+        if blocking:
+            raise ConflictError(
+                message="Transfer the ownership of your organizations with other members before deleting the account",
+                details={
+                    "reason": OWNERSHIP_TRANSFER_REQUIRED,
+                    "organizations": [{"id": str(org.id), "name": org.name} for org in blocking],
+                },
+            )
+        schedule = _schedule_of(user_id, await account_deletion_repo.schedule(db, user_id))
+        # Nobody can accept an invitation of an account that is going away.
+        await account_deletion_repo.delete_pending_invitations_sent_by(db, user_id)
+        notice = await account_emails.account_deletion_scheduled(db, user, schedule.purge_after)
+        await record_audit(
+            db,
+            actor_user_id=actor_id,
+            action=REQUESTED,
+            target_type="user",
+            target_id=str(user_id),
+            details={"purge_after": schedule.purge_after.isoformat()},
+            ip_address=ip_address,
+        )
+    logger.info("account_deletion_requested", extra={"user_id": str(user_id)})
+    if background is not None:
+        if notice is not None:
+            background.add_task(outbox.request_delivery, [notice])
+        if grace_period() == timedelta(0):
+            background.add_task(request_purge, [user_id])
+    return schedule
+
+
+async def cancel_deletion(user_id: UUID, *, actor_id: UUID, ip_address: str | None = None) -> User:
+    """Cancel a scheduled deletion (platform administrators): the account is active again.
+
+    Raises:
+        NotFoundError: No such account, or no deletion scheduled (already purged included).
+        ConflictError: The purge of the account has started (``purge_started``).
+    """
+    async with system_session("account deletion: cancel") as db:
+        user = await account_deletion_repo.lock_user(db, user_id)
+        if user is None or user.deletion_requested_at is None:
+            raise NotFoundError(
+                message="No deletion is scheduled for this account", details={"user_id": str(user_id)}
+            )
+        # The purge has started rewriting the audit entries of the account, which cannot be
+        # undone: the account does not come back half pseudonymised.
+        if user.purge_started_at is not None:
+            raise ConflictError(
+                message="The purge of this account has started: the deletion can no longer be cancelled",
+                details={"reason": PURGE_STARTED},
+            )
+        await account_deletion_repo.unschedule(db, user_id)
+        await record_audit(
+            db,
+            actor_user_id=actor_id,
+            action=CANCELLED,
+            target_type="user",
+            target_id=str(user_id),
+            ip_address=ip_address,
+        )
+        user = await account_deletion_repo.lock_user(db, user_id)
+    logger.info("account_deletion_cancelled", extra={"user_id": str(user_id)})
+    return user  # type: ignore[return-value]
+
+
+async def request_purge(ids: Sequence[UUID]) -> None:
+    """Ask the worker to purge ``ids`` now (grace period 0), once the request is committed.
+
+    Best effort, and never raises: the scheduled purge takes the accounts the broker missed.
+    """
+    try:
+        from app.worker.tasks.account_deletion_tasks import enqueue_purge  # the tasks import this module
+
+        await enqueue_purge([str(user_id) for user_id in ids])
+    except Exception:
+        logger.warning("account_purge_request_failed", extra={"accounts": len(ids)}, exc_info=True)
+
+
+# --- The purge -------------------------------------------------------------------------------
+
+
+@dataclass
+class PurgeReport:
+    purged: int = 0
+    failed: int = 0
+
+
+async def purge_due(
+    sessions: SessionFactory,
+    *,
+    ids: Sequence[UUID] | None = None,
+    limit: int = PURGE_BATCH_SIZE,
+    budget: timedelta = PURGE_TIME_BUDGET,
+) -> PurgeReport:
+    """Purge the accounts whose grace period has passed (only ``ids`` when given), each in a
+    transaction of its own. An account that fails is left whole, logged, and retried by the next
+    run; an interruption (a crash, a cancelled job) rolls back the account in progress only."""
+    report = PurgeReport()
+    passed: list[UUID] = []
+    stop = time.monotonic() + budget.total_seconds()
+    for _ in range(limit):
+        if time.monotonic() >= stop:
+            break
+        async with sessions() as db:
+            user = await account_deletion_repo.claim_due(db, grace=grace_period(), ids=ids, exclude=passed)
+            if user is None:
+                break
+            user_id = user.id
+            if user.purge_started_at is None:
+                # Recorded and committed before the first irreversible step (the audit pages):
+                # a cancellation is refused from now on. The account is claimed again after the
+                # commit; another worker may have taken it meanwhile.
+                await account_deletion_repo.mark_purge_started(db, user_id)
+                await db.commit()
+                user = await account_deletion_repo.claim_due(db, grace=grace_period(), ids=[user_id])
+                if user is None:
+                    continue
+            try:
+                # The audit first, a page per transaction of its own: a long history takes
+                # several transactions, and several runs when the time is up, never one
+                # transaction longer than the job (rewritten entries no longer match).
+                if not await _pseudonymise_audit(sessions, user_id, user.email, stop):
+                    await db.rollback()
+                    break
+                await _purge(db, user)
+            except Exception:
+                await db.rollback()
+                report.failed += 1
+                logger.exception("account_purge_failed", extra={"user_id": str(user_id)})
+                passed.append(user_id)
+                continue
+            await db.commit()
+            report.purged += 1
+        logger.info("account_purged", extra={"pseudonym": str(pseudonym(user_id))})
+    return report
+
+
+async def _purge(db: AsyncSession, user: User) -> None:
+    user_id, email, avatar = user.id, user.email, user.avatar_url
+    alias = str(pseudonym(user_id))
+    # Purges of two members of one organization decide one after the other (who else owns it,
+    # whether anyone else is left in it), not on the same state.
+    await account_deletion_repo.lock_organizations_of(db, user_id)
+    await _hand_over_ownership(db, user_id, alias)
+    organizations = await account_deletion_repo.sole_member_organizations(db, user_id)
+    organization_ids = [org.id for org in organizations]
+{%- if enable_rag %}
+    await _delete_knowledge(db, user_id, organization_ids)
+{%- endif %}
+    await account_deletion_repo.delete_conversations(db, user_id, organization_ids)
+    await account_deletion_repo.keep_shared_conversations(db, user_id)
+    for org in organizations:
+        await remove_avatar(avatar_folder("organization", org.id), org.avatar_url)
+    await account_deletion_repo.delete_organizations(db, organization_ids)
+    await account_deletion_repo.delete_api_keys_created_by(db, user_id)
+    await account_deletion_repo.delete_pending_invitations_sent_by(db, user_id)
+    await account_deletion_repo.delete_pending_invitations_received(db, email)
+    await account_deletion_repo.pseudonymise_invitations_received(db, user_id, email, alias)
+    # Entries written since the pages above (normally none).
+    await _rewrite_audit(db, user_id, email, await account_deletion_repo.audit_entries_naming(db, user_id, email))
+    await account_deletion_repo.delete_outbox_events(
+        db, user_id, email, keep_pending_kind=account_emails.DELETION_NOTICE_KIND
+    )
+    await remove_avatar(avatar_folder("user", user_id), avatar)
+{%- if enable_memory %}
+    # The memory store has no foreign key to users; a failure leaves the account for the next run.
+    await forget_user_memory(user_id)
+{%- endif %}
+    if not await account_deletion_repo.delete_user(db, user_id):
+        raise LookupError("the account was not deleted")
+    # The shares to the user went with the account: a kept conversation they were the last
+    # reader of goes too.
+    await conversation_repo.drop_unread_kept_conversations(db)
+
+
+
+async def _hand_over_ownership(db: AsyncSession, user_id: UUID, alias: str) -> None:
+    """An organization of which the user is still the only owner while it has other members
+    (it gained them during the grace period) passes to its oldest admin, else to its oldest
+    member; the audit names the user by its pseudonym."""
+    for org in await account_deletion_repo.organizations_blocking_deletion(db, user_id):
+        new_owner = await account_deletion_repo.promote_successor(db, org.id, user_id)
+        await record_audit(
+            db,
+            actor_user_id=UUID(alias),
+            action=OWNERSHIP_TRANSFERRED,
+            organization_id=org.id,
+            target_type="user",
+            target_id=str(new_owner),
+            details={"reason": "account_deleted"},
+        )
+        logger.info("organization_ownership_transferred", extra={"organization_id": str(org.id)})
+{%- if enable_rag %}
+
+
+async def _delete_knowledge(db: AsyncSession, user_id: UUID, organization_ids: Sequence[UUID]) -> None:
+    """The personal knowledge bases and those of the deleted organizations, with their documents.
+    Their vectors are deleted by the worker once this transaction is committed (outbox events,
+    app/services/vector_cleanup.py): a rollback deletes nothing, a failing store is retried."""
+    knowledge_bases = await account_deletion_repo.knowledge_bases_to_delete(db, user_id, organization_ids)
+    for kb in knowledge_bases:
+        await vector_cleanup.delete_collection_later(db, kb.collection_name)
+    for collection, document in await account_deletion_repo.loose_document_vectors(db, organization_ids):
+        await vector_cleanup.delete_document_later(db, collection, document)
+    await account_deletion_repo.delete_knowledge_content(db, [kb.id for kb in knowledge_bases], organization_ids)
+{%- endif %}
+
+
+# Keys of the audit details whose value is personal data of the person an entry is about, as
+# actor or target, whatever the value: no history of the addresses an account had is kept, so a
+# previous address is found by its key, not by its value.
+PERSONAL_DETAIL_KEYS = frozenset({"full_name", "email", "target_email", "new_email", "previous_email"})
+# Key the audit adds when an administrator acts through an impersonation (app/core/audit.py):
+# the address of such an entry is the administrator's.
+ACTING_ADMIN_KEY = "acting_admin_id"
+
+
+def _replacing(user_id: UUID, email: str, alias: str, *, about: bool) -> Any:
+    """A function that replaces, with ``alias``, the account's personal data in audit details
+    (nested values included): every value that is the account's id or address, and, in an
+    entry ``about`` the account, every value of ``PERSONAL_DETAIL_KEYS``. Values are compared
+    whole, the address without case: another person's address that contains this one
+    (``lad@example.com``, ``bad@example.com.evil.org``) is left as it is."""
+    names = {str(user_id).casefold(), email.casefold()}
+
+    def replace(value: Any) -> Any:
+        if isinstance(value, str):
+            return alias if value.casefold() in names else value
+        if isinstance(value, dict):
+            return {
+                key: alias if about and key in PERSONAL_DETAIL_KEYS and item is not None else replace(item)
+                for key, item in value.items()
+            }
+        if isinstance(value, list):
+            return [replace(item) for item in value]
+        return value
+
+    return replace
+
+
+async def _pseudonymise_audit(sessions: SessionFactory, user_id: UUID, email: str, stop: float) -> bool:
+    """Pseudonymise the audit entries of the user, ``AUDIT_PAGE_SIZE`` per transaction; False
+    when the time of the run (``stop``) is up first."""
+    after: UUID | None = None
+    while True:
+        if time.monotonic() >= stop:
+            return False
+        async with sessions() as db:
+            entries = await account_deletion_repo.audit_entries_naming(
+                db, user_id, email, after=after, limit=AUDIT_PAGE_SIZE
+            )
+            await _rewrite_audit(db, user_id, email, entries)
+            await db.commit()
+        if len(entries) < AUDIT_PAGE_SIZE:
+            return True
+        after = entries[-1].id
+
+
+async def _rewrite_audit(db: AsyncSession, user_id: UUID, email: str, entries: Sequence[Any]) -> None:
+    alias = str(pseudonym(user_id))
+    for entry in entries:
+        values: dict[str, Any] = {}
+        own_action = entry.actor_user_id == user_id
+        about = own_action or entry.target_id == str(user_id)
+        if own_action:
+            values["actor_user_id"] = UUID(alias)
+            # The address the user acted from; an administrator acting through an impersonation
+            # keeps theirs.
+            if entry.ip_address is not None and ACTING_ADMIN_KEY not in (entry.details or {}):
+                values["ip_address"] = None
+        if entry.target_id == str(user_id):
+            values["target_id"] = alias
+        replace = _replacing(user_id, email, alias, about=about)
+        if entry.details is not None and (details := replace(entry.details)) != entry.details:
+            values["details"] = details
+        if values:
+            await account_deletion_repo.rewrite_audit_entry(db, entry.id, values)
+{%- endif %}

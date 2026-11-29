@@ -287,6 +287,52 @@ async def test_a_code_sent_to_another_browser_signs_nobody_in(
     users.get_by_id.assert_not_awaited()
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("deletion_requested_at", "reason"),
+    [(None, "account_disabled"), ("2026-11-29T00:00:00+00:00", "deletion_scheduled")],
+)
+async def test_an_inactive_account_returns_to_the_sign_in_page_with_its_reason(
+    client: AsyncClient, providers, users, mock_redis: MagicMock, monkeypatch: pytest.MonkeyPatch,
+    deletion_requested_at: str | None, reason: str,
+) -> None:
+    """Keelstone (issue #13): a scheduled deletion is told apart from a deactivation."""
+    users.get_or_create_oauth_user = AsyncMock(
+        return_value=SimpleNamespace(id=uuid4(), is_active=False, deletion_requested_at=deletion_requested_at)
+    )
+    provider_client = MagicMock()
+    provider_client.authorize_access_token = AsyncMock(
+        return_value={"userinfo": {"sub": "oid-1", "email": "ada@example.com"}}
+    )
+    monkeypatch.setattr(routes, "client", lambda _name: provider_client)
+
+    response = await client.get("/api/v1/oauth/entra/callback?code=x&state=y")
+
+    target = urlparse(response.headers["location"])
+    assert (target.path, parse_qs(target.query)["error"]) == ("/login", [reason])
+    mock_redis.set.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_a_code_of_an_account_scheduled_for_deletion_signs_nobody_in(
+    client: AsyncClient, users, mock_redis: MagicMock
+) -> None:
+    """Keelstone (issue #13): the deletion is requested between the callback and the exchange."""
+    from app.core.config import settings
+
+    user = SimpleNamespace(id=uuid4(), is_active=False, token_epoch=1, deletion_requested_at="2026-11-29")
+    users.get_by_id = AsyncMock(return_value=user)
+    mock_redis.raw = MagicMock()
+    mock_redis.raw.getdel = AsyncMock(return_value=f"{user.id}:{hashlib.sha256(b'browser-binding').hexdigest()}")
+    headers = {"Origin": settings.CORS_ORIGINS[0], "Cookie": f"{routes.BINDING_COOKIE}=browser-binding"}
+
+    response = await client.post("/api/v1/oauth/exchange", json={"code": "c" * 43}, headers=headers)
+
+    assert response.status_code == 401
+    assert response.json()["details"]["reason"] == "deletion_scheduled"
+    assert not any(c.startswith("access_token=") for c in response.headers.get_list("set-cookie"))
+
+
 def _account(**fields: object) -> SimpleNamespace:
     base = {
         "id": uuid4(),

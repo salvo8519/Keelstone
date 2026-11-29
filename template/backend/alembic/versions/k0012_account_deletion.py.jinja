@@ -1,0 +1,158 @@
+{%- if enable_teams and use_postgresql %}
+"""account deletion in two phases (Keelstone)
+
+Revision ID: k0012_account_deletion
+Revises: k0011_outbox_events
+Create Date: 2026-11-29T00:00:00+00:00
+
+The deletion of an account is requested, then purged after a grace period
+(app/services/account_deletion.py):
+
+* users.deletion_requested_at: when the deletion was requested (the account is inactive from
+  then on), and users.purge_started_at: when its purge started (no cancellation from then on).
+  The application login cannot change them (FROZEN_COLUMNS).
+* conversations.author_deleted: a conversation kept, without its author, for the members it was
+  shared with. Its user_id is NULL like that of a conversation of an API key, and the flag keeps
+  it from becoming one: conversation_access (app/db/tenancy.py) gives the API keys of an
+  organization only the conversations without an author that never had one.
+* The references to the deleted account in rows that are kept become NULL instead of refusing
+  the deletion: organizations.created_by_user_id (was RESTRICT), invitations.invited_by_user_id
+  and accepted_by_user_id, organization_members.invited_by_user_id, conversation_shares.shared_by
+  (was CASCADE, which removed the shares of a kept conversation).
+
+Row level security is applied again to the tables concerned, with the new conversation_access.
+
+The downgrade removes what the previous schema cannot hold: the conversations kept without
+their author (they would become conversations of the organization's API keys) and the shares
+without their author, the invitations without their inviter, and the organizations without
+their creator and without members; an organization without its creator that has members is
+attributed to its oldest owner (or member). An account whose deletion was requested stays
+deactivated. The function conversation_access and the insert rule of conversations are restored
+as k0011 left them, and drop_unread_kept_conversations is removed.
+"""
+
+from dataclasses import replace
+from unittest.mock import patch
+
+import sqlalchemy as sa
+from alembic import op
+
+from app.db.tenancy import POLICIES, definer_clause, security_schema, segregation_statements, table_statements
+
+revision = "k0012_account_deletion"
+down_revision = "k0011_outbox_events"
+branch_labels = None
+depends_on = None
+
+# (table, column, ON DELETE before, nullable before) of the references to users that become
+# ON DELETE SET NULL and nullable.
+REFERENCES = (
+    ("organizations", "created_by_user_id", "RESTRICT", False),
+    ("organization_members", "invited_by_user_id", None, True),
+    ("invitations", "invited_by_user_id", None, False),
+    ("invitations", "accepted_by_user_id", None, True),
+    ("conversation_shares", "shared_by", "CASCADE", False),
+)
+SEGREGATED = {
+    "users",
+    "conversations",
+    "conversation_shares",
+    "organizations",
+    "organization_members",
+    "invitations",
+}
+CHECK_NAME = "conversations_deleted_author_has_no_user_check"
+INDEX_NAME = "users_deletion_requested_at_idx"
+KEPT_INDEX_NAME = "conversations_author_deleted_idx"
+
+
+def _foreign_key(table: str, column: str) -> str:
+    """The name of the foreign key of ``table.column`` to users (named by earlier migrations)."""
+    for key in sa.inspect(op.get_bind()).get_foreign_keys(table):
+        if key["constrained_columns"] == [column] and key["referred_table"] == "users":
+            return key["name"]
+    raise LookupError(f"{table}.{column} has no foreign key to users")
+
+
+def _reference(table: str, column: str, ondelete: str | None, nullable: bool) -> None:
+    name = _foreign_key(table, column)
+    op.drop_constraint(name, table, type_="foreignkey")
+    op.alter_column(table, column, nullable=nullable)
+    op.create_foreign_key(name, table, "users", [column], ["id"], ondelete=ondelete)
+
+
+def upgrade() -> None:
+    op.add_column("users", sa.Column("deletion_requested_at", sa.DateTime(timezone=True), nullable=True))
+    op.add_column("users", sa.Column("purge_started_at", sa.DateTime(timezone=True), nullable=True))
+    op.create_index(
+        INDEX_NAME,
+        "users",
+        ["deletion_requested_at"],
+        postgresql_where=sa.text("deletion_requested_at IS NOT NULL"),
+    )
+    op.add_column(
+        "conversations",
+        sa.Column("author_deleted", sa.Boolean(), nullable=False, server_default=sa.false()),
+    )
+    op.create_check_constraint(CHECK_NAME, "conversations", "NOT author_deleted OR user_id IS NULL")
+    op.create_index(KEPT_INDEX_NAME, "conversations", ["id"], postgresql_where=sa.text("author_deleted"))
+    for table, column, _, _ in REFERENCES:
+        _reference(table, column, "SET NULL", True)
+    op.execute("SET LOCAL check_function_bodies = off")
+    for statement in segregation_statements(SEGREGATED):
+        op.execute(statement)
+
+
+# conversation_access as k0011 left it (the downgrade removes the column the new one reads),
+# with the search path that ends with pg_temp (definer_clause).
+_PREVIOUS_CONVERSATION_ACCESS = """
+CREATE OR REPLACE FUNCTION "{s}".conversation_access(conv uuid) RETURNS text
+{definer} AS
+$$ SELECT CASE
+    WHEN c.user_id IS NOT NULL AND c.user_id = "{s}".current_user_id() THEN 'owner'
+    WHEN c.user_id IS NULL AND "{s}".is_service()
+        AND c.organization_id = "{s}".current_organization_id() THEN 'owner'
+    ELSE (SELECT s.permission::text FROM conversation_shares s
+          WHERE s.conversation_id = c.id AND s.shared_with = "{s}".current_user_id()
+          ORDER BY (s.permission::text = 'edit') DESC LIMIT 1)
+   END
+   FROM conversations c WHERE c.id = conv $$
+"""
+
+
+def downgrade() -> None:
+    # What the previous schema cannot hold (see the module docstring).
+    op.execute("DELETE FROM conversations WHERE author_deleted")
+    op.execute("DELETE FROM conversation_shares WHERE shared_by IS NULL")
+    op.execute("DELETE FROM invitations WHERE invited_by_user_id IS NULL")
+    op.execute(
+        """
+        UPDATE organizations o SET created_by_user_id = (
+            SELECT m.user_id FROM organization_members m WHERE m.organization_id = o.id
+            ORDER BY (m.role = 'owner') DESC, m.joined_at, m.user_id LIMIT 1)
+        WHERE o.created_by_user_id IS NULL
+        """
+    )
+    op.execute("DELETE FROM organizations WHERE created_by_user_id IS NULL")
+    op.execute(_PREVIOUS_CONVERSATION_ACCESS.format(s=security_schema("public"), definer=definer_clause("public")))
+    op.execute(f'DROP FUNCTION IF EXISTS "{security_schema("public")}".drop_unread_kept_conversations()')
+    # The policies of conversations as k0011 left them: the insert rule without author_deleted,
+    # applied before the column goes (a policy that reads a column keeps it from being dropped).
+    previous = [
+        replace(policy, check=policy.check.replace("NOT author_deleted AND ", ""), requires=())
+        if policy.requires
+        else policy
+        for policy in POLICIES["conversations"]
+    ]
+    with patch.dict(POLICIES, {"conversations": previous}):
+        for statement in table_statements("conversations"):
+            op.execute(statement)
+    for table, column, ondelete, nullable in REFERENCES:
+        _reference(table, column, ondelete, nullable)
+    op.drop_index(KEPT_INDEX_NAME, table_name="conversations")
+    op.drop_constraint(CHECK_NAME, "conversations", type_="check")
+    op.drop_column("conversations", "author_deleted")
+    op.drop_index(INDEX_NAME, table_name="users")
+    op.drop_column("users", "purge_started_at")
+    op.drop_column("users", "deletion_requested_at")
+{%- endif %}

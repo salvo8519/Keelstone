@@ -24,6 +24,7 @@ class EmailKey(enum.StrEnum):
     EMAIL_CHANGE = "email_change"
     EMAIL_CHANGE_REQUESTED = "email_change_requested"
     EMAIL_CHANGED = "email_changed"
+    ACCOUNT_DELETION_SCHEDULED = "account_deletion_scheduled"
     MAGIC_LINK = "magic_link"
     PASSWORD_RESET = "password_reset"  # noqa: S105 - a template key
     ACCOUNT_EXISTS = "account_exists"
@@ -54,6 +55,7 @@ _CATEGORIES: dict[EmailKey, EmailCategory] = {
     EmailKey.EMAIL_CHANGE: EmailCategory.TRANSACTIONAL,
     EmailKey.EMAIL_CHANGE_REQUESTED: EmailCategory.TRANSACTIONAL,
     EmailKey.EMAIL_CHANGED: EmailCategory.TRANSACTIONAL,
+    EmailKey.ACCOUNT_DELETION_SCHEDULED: EmailCategory.TRANSACTIONAL,
     EmailKey.MAGIC_LINK: EmailCategory.TRANSACTIONAL,
     EmailKey.PASSWORD_RESET: EmailCategory.TRANSACTIONAL,
     EmailKey.ACCOUNT_EXISTS: EmailCategory.TRANSACTIONAL,
@@ -242,6 +244,19 @@ class EmailService:
             key=EmailKey.EMAIL_CHANGED,
             to=to,
             context={"name": name, "new_email": new_email, "app_name": "{{ project_name }}"},
+            language=language,
+            delivery_id=delivery_id,
+        )
+
+    async def send_account_deletion_scheduled(
+        self, *, to: str, name: str, deletion_date: str, language: str | None = None,
+        delivery_id: str | None = None,
+    ) -> SendResult:
+        """Keelstone: notice that the account is deactivated and will be deleted on ``deletion_date``."""
+        return await self.send(
+            key=EmailKey.ACCOUNT_DELETION_SCHEDULED,
+            to=to,
+            context={"name": name, "deletion_date": deletion_date, "app_name": "{{ project_name }}"},
             language=language,
             delivery_id=delivery_id,
         )

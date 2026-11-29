@@ -26,29 +26,17 @@ from app.repositories import sync_source as sync_source_repo
 from app.services.rag.config import DocumentExtensions, rag_status_channel
 from app.services.rag.connectors import CONNECTOR_REGISTRY
 from app.services.rag.documents import DocumentProcessor
-from app.services.rag.embeddings import EmbeddingService
 from app.services.rag.ingestion import IngestionService
 from app.services.knowledge_base import collection_tenant
 from app.services.sync_source import SyncSourceService
-{%- if use_milvus %}
-from app.services.rag.vectorstore import MilvusVectorStore as VectorStore
-{%- elif use_qdrant %}
-from app.services.rag.vectorstore import QdrantVectorStore as VectorStore
-{%- elif use_chromadb %}
-from app.services.rag.vectorstore import ChromaVectorStore as VectorStore
-{%- elif use_pgvector %}
-from app.services.rag.vectorstore import PgVectorStore as VectorStore
-{%- endif %}
+from app.services.rag.vectorstore import build_vector_store
 
 logger = logging.getLogger(__name__)
 
 
 def _build_ingestion_service() -> IngestionService:
-    rag_settings = settings.rag
-    embed_service = EmbeddingService(settings=rag_settings)
-    vector_store = VectorStore(settings=rag_settings, embedding_service=embed_service)
-    processor = DocumentProcessor(settings=rag_settings)
-    return IngestionService(processor=processor, vector_store=vector_store)
+    processor = DocumentProcessor(settings=settings.rag)
+    return IngestionService(processor=processor, vector_store=build_vector_store())
 
 
 {%- if use_celery %}

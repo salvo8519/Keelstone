@@ -33,10 +33,21 @@ from app.core.config import settings
 logger = logging.getLogger(__name__)
 
 ALLOWED_MIME_TYPES = {
-    "image/jpeg", "image/png", "image/gif", "image/webp",
-    "text/plain", "text/markdown", "text/csv", "text/html", "text/css",
-    "text/xml", "text/x-python", "text/javascript", "text/x-yaml",
-    "application/json", "application/pdf",
+    "image/jpeg",
+    "image/png",
+    "image/gif",
+    "image/webp",
+    "text/plain",
+    "text/markdown",
+    "text/csv",
+    "text/html",
+    "text/css",
+    "text/xml",
+    "text/x-python",
+    "text/javascript",
+    "text/x-yaml",
+    "application/json",
+    "application/pdf",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     "application/x-yaml",
 }
@@ -110,7 +121,9 @@ async def iter_bytes(data: bytes, chunk_size: int = CHUNK_SIZE) -> AsyncIterator
         yield data[start : start + chunk_size]
 
 
-async def iter_readable(source: AsyncReadable, chunk_size: int = CHUNK_SIZE) -> AsyncIterator[bytes]:
+async def iter_readable(
+    source: AsyncReadable, chunk_size: int = CHUNK_SIZE
+) -> AsyncIterator[bytes]:
     """An upload, chunk by chunk (the whole file is never read at once)."""
     while chunk := await source.read(chunk_size):
         yield chunk
@@ -311,7 +324,9 @@ class S3Config:
     addressing_style: str = "auto"
 
     def __repr__(self) -> str:  # the secret never reaches a log or a traceback
-        return f"S3Config(bucket={self.bucket!r}, endpoint={self.endpoint!r}, region={self.region!r})"
+        return (
+            f"S3Config(bucket={self.bucket!r}, endpoint={self.endpoint!r}, region={self.region!r})"
+        )
 
 
 def _is_missing(error: Exception) -> bool:
@@ -369,7 +384,10 @@ class S3FileStorage(BaseFileStorage):
                 while len(buffer) >= S3_PART_SIZE:
                     if upload_id is None:
                         created = await asyncio.to_thread(
-                            self.client.create_multipart_upload, Bucket=self.bucket, Key=key, **extra
+                            self.client.create_multipart_upload,
+                            Bucket=self.bucket,
+                            Key=key,
+                            **extra,
                         )
                         upload_id = created["UploadId"]
                     part, buffer = bytes(buffer[:S3_PART_SIZE]), buffer[S3_PART_SIZE:]
@@ -380,7 +398,9 @@ class S3FileStorage(BaseFileStorage):
                 )
             else:
                 if buffer:
-                    parts.append(await self._upload_part(key, upload_id, len(parts) + 1, bytes(buffer)))
+                    parts.append(
+                        await self._upload_part(key, upload_id, len(parts) + 1, bytes(buffer))
+                    )
                 await asyncio.to_thread(
                     self.client.complete_multipart_upload,
                     Bucket=self.bucket,
@@ -392,12 +412,17 @@ class S3FileStorage(BaseFileStorage):
             if upload_id is not None:
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(
-                        self.client.abort_multipart_upload, Bucket=self.bucket, Key=key, UploadId=upload_id
+                        self.client.abort_multipart_upload,
+                        Bucket=self.bucket,
+                        Key=key,
+                        UploadId=upload_id,
                     )
             raise
         return meter.result()
 
-    async def _upload_part(self, key: str, upload_id: str, number: int, data: bytes) -> dict[str, Any]:
+    async def _upload_part(
+        self, key: str, upload_id: str, number: int, data: bytes
+    ) -> dict[str, Any]:
         response = await asyncio.to_thread(
             self.client.upload_part,
             Bucket=self.bucket,
@@ -432,7 +457,9 @@ class S3FileStorage(BaseFileStorage):
             for page in paginator.paginate(Bucket=self.bucket, Prefix=prefix):
                 keys = [{"Key": item["Key"]} for item in page.get("Contents", [])]
                 if keys:
-                    self.client.delete_objects(Bucket=self.bucket, Delete={"Objects": keys, "Quiet": True})
+                    self.client.delete_objects(
+                        Bucket=self.bucket, Delete={"Objects": keys, "Quiet": True}
+                    )
                     count += len(keys)
             return count
 
@@ -449,7 +476,9 @@ class S3FileStorage(BaseFileStorage):
 
     async def list_keys(self, prefix: str) -> AsyncIterator[tuple[str, datetime]]:
         paginator = self.client.get_paginator("list_objects_v2")
-        pages: Iterator[dict[str, Any]] = iter(paginator.paginate(Bucket=self.bucket, Prefix=prefix))
+        pages: Iterator[dict[str, Any]] = iter(
+            paginator.paginate(Bucket=self.bucket, Prefix=prefix)
+        )
         while page := await asyncio.to_thread(_next_page, pages):
             for item in page.get("Contents", []):
                 yield item["Key"], item["LastModified"]
@@ -526,12 +555,17 @@ def is_inside(folder: str, key: str | None) -> bool:
     )
 
 
+async def remove_avatar(folder: str, current: str | None) -> None:
+    """Remove the avatar ``current`` if it lies in its owner's ``folder`` (best effort)."""
+    if is_inside(folder, current):
+        with contextlib.suppress(Exception):
+            await get_file_storage("local").delete(current)  # type: ignore[arg-type]
+
+
 async def replace_avatar(folder: str, current: str | None, filename: str, data: bytes) -> str:
     """Store a new avatar in ``folder`` and remove the previous one if it is the owner's."""
     storage = get_file_storage("local")
-    if is_inside(folder, current):
-        with contextlib.suppress(Exception):
-            await storage.delete(current)  # type: ignore[arg-type]
+    await remove_avatar(folder, current)
     # ``save`` keeps only the last component of its folder argument, which put the file outside
     # ``folder``, where ``avatar_path`` never finds it: the key is built here.
     key = f"{folder}/{make_storage_filename(filename)}"

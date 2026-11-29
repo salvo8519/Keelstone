@@ -39,6 +39,10 @@ celery_app.conf.beat_schedule = {
         "task": "app.worker.tasks.outbox_tasks.prune_outbox_task",
         "schedule": crontab(hour=4, minute=45),
     },
+    "account-purge": {
+        "task": "app.worker.tasks.account_deletion_tasks.purge_deleted_accounts_task",
+        "schedule": crontab(minute=20),
+    },
     "storage-cleanup": {
         "task": "app.worker.tasks.storage_tasks.cleanup_storage_task",
         "schedule": crontab(hour=4, minute=30),

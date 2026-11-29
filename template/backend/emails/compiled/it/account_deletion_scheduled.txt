@@ -1,0 +1,9 @@
+Subject: Il tuo account [[app_name]] sarà eliminato
+
+Ciao [[name]],
+
+è stata chiesta l'eliminazione del tuo account [[app_name]]. L'account è disattivato: tutte le sessioni sono terminate e l'accesso è rifiutato. I suoi dati saranno eliminati il [[deletion_date]] (UTC).
+
+Se non l'hai chiesto tu, contatta gli amministratori di [[app_name]] prima di quella data: possono annullare l'eliminazione.
+
+Il team di [[app_name]]

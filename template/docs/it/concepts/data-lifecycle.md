@@ -1,0 +1,148 @@
+---
+source: concepts/data-lifecycle.md
+source_hash: 695e0a66a467
+---
+# Ciclo di vita dei dati: eliminare un account
+
+Un account viene eliminato in due fasi: una richiesta, che ha effetto subito, e una
+cancellazione definitiva, che rimuove i dati dopo un periodo di tolleranza. L'utente e un
+amministratore della piattaforma seguono lo stesso percorso (`app/services/account_deletion.py`),
+quindi il risultato non dipende da chi ha chiesto.
+
+## La richiesta
+
+`DELETE /api/v1/users/me` (l'utente) e `DELETE /api/v1/admin/users/{id}` o
+`DELETE /api/v1/users/{id}` (un amministratore della piattaforma) rispondono `202 Accepted` con
+l'ora della richiesta e l'ora da cui parte la cancellazione definitiva. Chi chiede dimostra di
+nuovo la propria identità, con le regole di una modifica al proprio account: la password attuale
+se l'account ne ha una, altrimenti un accesso negli ultimi 5 minuti; i tentativi contano sullo
+stesso limite per utente. In una sola transazione:
+
+- l'account viene disattivato e la sua versione di sessione aumenta, quindi ogni sessione
+  termina, su ogni dispositivo; il browser che ha chiesto viene disconnesso;
+- `deletion_requested_at` registra la richiesta;
+- gli inviti in attesa inviati dall'utente vengono eliminati;
+- un avviso viene scritto nell'[outbox transazionale](outbox.md) e inviato all'indirizzo
+  dell'account: indica la data dell'eliminazione e che un amministratore può annullarla;
+- una voce di audit registra chi ha chiesto.
+
+Viene salvato tutto o niente: la route non risponde mai con un successo se l'eliminazione non
+è programmata. Una seconda richiesta restituisce la programmazione in vigore.
+
+La richiesta viene rifiutata con `409 Conflict`, con il motivo in `details.reason`:
+
+| Motivo | Quando | Che cosa fare |
+| --- | --- | --- |
+| `administrator` | L'account è di un amministratore della piattaforma | Prima rimuovere il ruolo |
+| `account_inactive` | L'account è disattivato | Prima riattivarlo: un annullamento riattiva l'account, e non deve annullare la disattivazione decisa da un amministratore |
+| `ownership_transfer_required` | L'utente è l'unico proprietario di organizzazioni con altri membri (`details.organizations`) | Prima trasferirne la proprietà |
+
+Durante il periodo di tolleranza ogni modo di accedere viene rifiutato con il motivo
+`deletion_scheduled`: password, link di accesso, single sign-on (la pagina di accesso mostra il
+motivo) e il rinnovo di una sessione. Vengono rifiutate anche le chiavi API create dall'utente.
+Un account disattivato senza eliminazione programmata mantiene il motivo `account_disabled`.
+
+Un amministratore della piattaforma annulla la richiesta con
+`DELETE /api/v1/admin/users/{id}/deletion` (l'elenco degli utenti mostra lo stato programmato e
+offre l'azione): l'account torna attivo, le sue chiavi API tornano a funzionare e l'utente accede
+come prima. L'annullamento viene registrato nell'audit ed è l'unico modo per tornare indietro:
+modificare l'account per renderlo attivo viene rifiutato (409, con l'indirizzo
+dell'annullamento in `details.cancel`), e un account reso attivo in altro modo non accede né
+viene cancellato finché la richiesta resta in vigore. L'annullamento è possibile finché non
+inizia la cancellazione definitiva dell'account (`users.purge_started_at`, registrato e salvato
+prima che la cancellazione definitiva riscriva qualcosa): da quel momento viene rifiutato (409,
+`purge_started`), così l'account non torna mai con una parte della sua storia di audit
+pseudonimizzata. L'annullamento non richiede una nuova
+autenticazione: va nella direzione sicura, e viene registrato nell'audit. Nessuno può
+impersonare un account con l'eliminazione programmata (409).
+
+## La cancellazione definitiva
+
+Un job pianificato del worker (ogni ora, allo stesso modo con Taskiq, Celery e ARQ) cancella gli
+account il cui periodo di tolleranza è trascorso, a lotti, ciascun account in una propria
+transazione. Le voci di audit dell'account vengono pseudonimizzate per prime, una pagina per
+transazione, così una storia lunga non rende mai una transazione più lunga del job:
+un'esecuzione che esaurisce il tempo si ferma lì, e la successiva riprende da dove si era
+fermata. Un errore lascia l'account intatto (le voci di audit già pseudonimizzate restano tali)
+e l'esecuzione successiva riprova; un'esecuzione interrotta (un crash, un deploy) perde solo la
+transazione in corso. Le organizzazioni dell'account vengono bloccate all'inizio della sua
+transazione, così le cancellazioni di due membri della stessa organizzazione decidono una dopo
+l'altra chi altro ne è proprietario e se vi resta qualcuno. I vettori
+delle basi di conoscenza e dei documenti eliminati vengono cancellati dal worker dopo il commit,
+tramite eventi dell'outbox scritti nella transazione della cancellazione definitiva, e ritentati
+finché l'archivio vettoriale non risponde: un rollback non cancella alcun vettore, e una
+collezione o un documento che nel frattempo una base di conoscenza o un documento usa di nuovo
+non viene toccato. I file degli
+avatar vengono rimossi prima del commit; rimuoverli di nuovo non ha effetti.
+
+Un'organizzazione di cui l'utente è ancora l'unico proprietario mentre ha altri membri (li ha
+acquisiti durante il periodo di tolleranza) passa a un altro membro: prima uno attivo e senza
+eliminazione programmata, poi l'admin più anziano, poi il membro più anziano. Il passaggio viene registrato nell'audit, con lo pseudonimo
+dell'utente come autore.
+
+| Dati | Che cosa fa la cancellazione definitiva |
+| --- | --- |
+| L'account, le sue appartenenze, preferenze, comandi slash, valutazioni | Eliminati |
+| Organizzazione personale, e ogni organizzazione di cui l'utente è l'unico membro | Eliminata con le conversazioni (comprese quelle mantenute dopo l'eliminazione di un membro precedente), basi di conoscenza, documenti, vettori, chiavi API, inviti e file |
+| Conversazioni private | Eliminate |
+| Conversazioni condivise con altri membri di un'organizzazione che resta | Mantenute senza autore, mostrate come di un utente eliminato (`author_deleted`); i link creati dall'utente vengono rimossi |
+| File allegati nella chat | Eliminati; i messaggi restano senza l'allegato |
+| Basi di conoscenza personali | Eliminate con documenti e vettori |
+| Basi di conoscenza e documenti delle organizzazioni che restano | Mantenuti |
+| Chiavi API create dall'utente | Eliminate |
+| Inviti inviati dall'utente | Quelli in attesa eliminati (alla richiesta); gli altri mantenuti senza chi ha invitato |
+| Inviti ricevuti dall'utente | Quelli in attesa eliminati; gli altri mantenuti, con l'indirizzo sostituito dallo pseudonimo dell'utente (anche quelli accettati con un indirizzo precedente) |
+| Organizzazioni create dall'utente che restano | Mantenute senza chi le ha create |
+| Registro di audit | Mantenuto e pseudonimizzato (sotto) |
+| Eventi dell'outbox dell'utente | Eliminati, compresi quelli conclusi e abbandonati, tranne l'avviso dell'eliminazione ancora in attesa, che viene comunque inviato |
+| Avatar | Eliminato |
+| Byte di file e documenti eliminati | Rimossi dalla pulizia giornaliera dello storage |
+| Token di rinnovo e contatori in Redis | Scadono da soli; la versione di sessione aumentata li rifiuta già |
+
+Una conversazione mantenuta senza autore non ha utente, come una conversazione di una chiave
+API. Non lo diventa mai: la regola del database che dà alle chiavi API di un'organizzazione le
+sue conversazioni senza autore (`conversation_access` in `app/db/tenancy.py`) esclude quelle il
+cui autore è stato eliminato, e nessuna chiave API può crearne una. Solo i membri con cui era
+condivisa continuano a leggerla. Quando l'ultimo di loro non c'è più (cancellato a sua volta,
+uscito dall'organizzazione, rimosso, o ha rinunciato alla condivisione), la conversazione viene
+eliminata nella stessa transazione.
+
+## Pseudonimi
+
+Il registro di audit viene mantenuto, così la traccia di ciò che è accaduto resta verificabile.
+L'utente viene sostituito da un solo pseudonimo per persona: un UUID derivato con HMAC-SHA256
+dall'id dell'account con la chiave `AUDIT_PSEUDONYM_KEY`. La stessa persona riceve sempre lo
+stesso pseudonimo, quindi le sue voci restano collegate tra loro; senza la chiave lo pseudonimo
+non può essere ricondotto all'account.
+
+- In ogni voce, l'utente come autore o come destinatario, e ogni valore dei dettagli che sia
+  l'id o l'indirizzo dell'utente, diventano lo pseudonimo. I valori sono confrontati per intero,
+  l'indirizzo senza distinguere maiuscole e minuscole: l'indirizzo di un'altra persona che
+  contiene quello dell'utente resta com'è.
+- Nelle voci che riguardano l'utente (come autore o destinatario), i valori delle chiavi
+  personali dei dettagli (`full_name`, `email`, `target_email`, `new_email`, `previous_email`)
+  diventano lo pseudonimo qualunque sia il valore: non viene conservata la storia degli
+  indirizzi di un account, quindi un indirizzo precedente si riconosce dalla sua chiave.
+- L'indirizzo IP delle azioni dell'utente viene rimosso. Si mantiene l'indirizzo di un
+  amministratore che agisce sull'utente, o che agisce come l'utente tramite un'impersonificazione.
+
+Un testo libero che cita un indirizzo non viene riscritto; l'applicazione non ne scrive.
+
+`AUDIT_PSEUDONYM_KEY` è un segreto di deploy come `SECRET_KEY`: obbligatorio in staging e in
+produzione, di almeno 32 caratteri. Non va ruotato: una chiave nuova dà alla stessa persona un
+nuovo pseudonimo, e le voci prima e dopo il cambio non sono più collegate.
+
+## Impostazioni e operatività
+
+| Impostazione | Predefinito | Significato |
+| --- | --- | --- |
+| `ACCOUNT_DELETION_GRACE_DAYS` | `30` | Giorni tra la richiesta e la cancellazione definitiva (da 0 a 365) |
+| `AUDIT_PSEUDONYM_KEY` | valore segnaposto, rifiutato nei deploy | Chiave degli pseudonimi |
+
+Con `ACCOUNT_DELETION_GRACE_DAYS=0` la richiesta chiede al worker la cancellazione definitiva
+appena è salvata (al meglio delle possibilità); quando il broker non accetta il job, la
+pianificazione oraria cancella l'account. L'avviso viene comunque inviato: la cancellazione
+definitiva mantiene l'avviso dell'eliminazione ancora in attesa.
+
+La cancellazione definitiva richiede un worker attivo con il suo scheduler (`make dev` li
+avvia). Il log indica un account cancellato solo con il suo pseudonimo (`account_purged`).

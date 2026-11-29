@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import case, func, select, tuple_, update as sql_update
+from sqlalchemy import case, func, select, text, tuple_, update as sql_update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 {%- if use_jwt %}
@@ -14,6 +14,9 @@ from app.db.models.user import User
 {%- endif %}
 
 from app.db.models.conversation import Conversation, Message, ToolCall
+{%- if enable_teams and use_postgresql and use_jwt %}
+from app.db.tenancy import security_schema
+{%- endif %}
 
 
 async def get_conversation_by_id(
@@ -561,3 +564,18 @@ async def complete_tool_call(
     return db_tool_call
 
 
+{%- if enable_teams and use_postgresql and use_jwt %}
+
+
+async def drop_unread_kept_conversations(db: AsyncSession) -> int:
+    """Keelstone: delete the conversations kept after their author's deletion that no member of
+    their organization may read any more; the number deleted.
+
+    Called, in the same transaction, by every change that can remove the last reader: the purge
+    of an account, a member leaving or removed, a share revoked. The database function does it
+    with the owner's rights (``drop_unread_kept_conversations`` in ``app/db/tenancy.py``), so a
+    request session may call it.
+    """
+    schema = security_schema(await db.scalar(text("SELECT current_schema()")) or "public")
+    return int(await db.scalar(text(f'SELECT "{schema}".drop_unread_kept_conversations()')) or 0)
+{%- endif %}

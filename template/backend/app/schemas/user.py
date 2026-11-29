@@ -2,6 +2,7 @@
 
 from datetime import datetime
 from enum import StrEnum
+from typing import Literal
 from uuid import UUID
 
 from pydantic import ConfigDict, EmailStr, Field, field_validator
@@ -167,6 +168,25 @@ class AccountDeletion(BaseSchema):
     )
 
 
+# Keelstone: why a deletion request is refused (409), in the documentation of the routes.
+DELETION_CONFLICTS = (
+    "The account is an administrator's, is deactivated, or is the only owner of organizations "
+    "with other members (details.reason)."
+)
+
+
+class AccountDeletionScheduled(BaseSchema):
+    """Keelstone: the answer to a deletion request (202). The account is deactivated now and
+    purged after the grace period; until then an administrator can cancel the deletion."""
+
+    status: Literal["scheduled"] = "scheduled"
+    user_id: UUID
+    requested_at: datetime = Field(description="When the deletion was requested.")
+    purge_after: datetime = Field(
+        description="From this time the account and its data are purged (by the next run of the worker)."
+    )
+
+
 class UpdatePassword(BaseSchema):
     """Own password change: the current password is required (from the official template)."""
 
@@ -182,6 +202,8 @@ class UserRead(UserBase, TimestampSchema):
     avatar_url: str | None = None
     onboarding_completed_at: datetime | None = None
     locale: str | None = None
+    # Keelstone: set while the deletion of the account is scheduled (it is inactive meanwhile).
+    deletion_requested_at: datetime | None = None
 
 
 class UserMe(UserRead):

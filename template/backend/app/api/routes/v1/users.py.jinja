@@ -19,11 +19,12 @@ from app.api.deps import (
 )
 from app.core.exceptions import BadRequestError, NotFoundError
 from app.core.security import issue_session_tokens
-from app.core.session_cookies import ACCESS_COOKIE, set_session_cookies
+from app.core.session_cookies import ACCESS_COOKIE, clear_session_cookies, set_session_cookies
 from app.core.user_content import avatar_response
-from app.db.models.user import UserRole
 from app.schemas.user import (
+    DELETION_CONFLICTS,
     AccountDeletion,
+    AccountDeletionScheduled,
     UpdatePassword,
     UserCreate,
     UserMe,
@@ -144,39 +145,58 @@ async def update_current_user_password(
         set_session_cookies(response, *issue_session_tokens(current_user))
 
 
+{%- if enable_teams and use_postgresql %}
 @router.delete(
     "/me",
-    status_code=status.HTTP_204_NO_CONTENT,
-    response_model=None,
+    status_code=status.HTTP_202_ACCEPTED,
+    response_model=AccountDeletionScheduled,
+    responses={409: {"description": DELETION_CONFLICTS}},
 {%- if enable_rate_limiting %}
     dependencies=[ReauthLimit],
 {%- endif %}
 )
 async def delete_current_user(
     request: Request,
+    response: Response,
     current_user: CurrentUser,
     user_service: UserSvc,
     body: AccountDeletion | None = None,
-) -> None:
-    """Delete the current user's account. Administrators cannot delete themselves.
+) -> Any:
+    """Schedule the deletion of the current user's account.
+
+    The account is deactivated at once: every session ends, signing in is refused, and a notice
+    is sent to its address. Its data is purged after the grace period (202, with the time from
+    which the purge runs); until then an administrator can cancel the deletion. A user who is the
+    only owner of organizations with other members is refused (409, the organizations listed in
+    ``details.organizations``): transfer their ownership first.
 
     The current password is required when the account has one (400 when it is missing or
     wrong); an account without a password needs a sign-in within the last 5 minutes (403 with
-    the reason ``recent_sign_in_required`` otherwise: sign in again).
+    the reason ``recent_sign_in_required`` otherwise: sign in again). An administrator's account
+    is refused (409) until the role is removed.
 
     \f
     Keelstone: upstream deleted the account on the session alone, so a stolen cookie or an
-    unlocked computer was enough to destroy it.
+    unlocked computer was enough to destroy it, and the delete itself was refused by row level
+    security while the route answered 204.
     """
-    if current_user.has_role(UserRole.ADMIN):
-        raise BadRequestError(message="Administrators cannot delete their own account")
     claims = getattr(request.state, "session_claims", None)
     await user_service.confirm_identity(
         current_user,
         body.current_password if body else None,
         claims.signed_in_at if claims else None,
     )
-    await user_service.delete(current_user.id)
+    schedule = await user_service.request_deletion(
+        current_user.id,
+        actor_id=current_user.id,
+        ip_address=request.client.host if request.client else None,
+    )
+    # Every session of the account ended: this browser's cookies go too.
+    clear_session_cookies(response)
+    return AccountDeletionScheduled(
+        user_id=schedule.user_id, requested_at=schedule.requested_at, purge_after=schedule.purge_after
+    )
+{%- endif %}
 
 
 @router.post("", response_model=UserRead, status_code=status.HTTP_201_CREATED)
@@ -277,14 +297,44 @@ async def update_user_by_id(
     return user
 
 
-@router.delete("/{user_id}", status_code=status.HTTP_204_NO_CONTENT, response_model=None)
+{%- if enable_teams and use_postgresql %}
+
+
+@router.delete(
+    "/{user_id}",
+    status_code=status.HTTP_202_ACCEPTED,
+    response_model=AccountDeletionScheduled,
+    responses={409: {"description": DELETION_CONFLICTS}},
+{%- if enable_rate_limiting %}
+    dependencies=[ReauthLimit],
+{%- endif %}
+)
 async def delete_user_by_id(
+    request: Request,
     user_id: UUID,
     user_service: AdminUserSvc,
-    _: CurrentAdmin,
-) -> None:
-    """Delete user by ID (admin only)."""
-    await user_service.delete(user_id)
+    admin: CurrentAdmin,
+    body: AccountDeletion | None = None,
+) -> Any:
+    """Schedule the deletion of a user (admin only), as ``DELETE /admin/users/{user_id}``.
+
+    The administrator proves their identity again, as for their own account.
+
+    \f
+    Keelstone: the same path as the user's own request (``app/services/account_deletion.py``).
+    """
+    claims = getattr(request.state, "session_claims", None)
+    schedule = await user_service.request_deletion_by_admin(
+        admin,
+        user_id,
+        current_password=body.current_password if body else None,
+        signed_in_at=claims.signed_in_at if claims else None,
+        ip_address=request.client.host if request.client else None,
+    )
+    return AccountDeletionScheduled(
+        user_id=schedule.user_id, requested_at=schedule.requested_at, purge_after=schedule.purge_after
+    )
+{%- endif %}
 
 
 {%- else %}

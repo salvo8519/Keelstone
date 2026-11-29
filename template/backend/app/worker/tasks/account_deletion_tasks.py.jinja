@@ -1,0 +1,85 @@
+{%- if enable_teams and use_postgresql and (use_celery or use_taskiq or use_arq) %}
+"""Account deletion tasks: purge the accounts whose grace period has passed (Keelstone).
+
+The purge runs every hour on the scheduler of the task backend; with a grace period of 0 the
+request asks for the purge of its account at once (``enqueue_purge``). The work itself is in
+``app/services/account_deletion.py``.
+"""
+
+import asyncio
+from dataclasses import asdict
+from typing import Any
+from uuid import UUID
+
+{%- if use_celery %}
+from celery import shared_task
+{%- elif use_taskiq %}
+from app.worker.taskiq_app import broker
+{%- endif %}
+
+from app.db.session import worker_sessions
+from app.services import account_deletion
+
+{%- if not use_celery %}
+
+# Seconds the API waits for the broker to take a purge request; the scheduled purge covers a
+# request that could not be queued.
+ENQUEUE_TIMEOUT = 5
+{%- endif %}
+
+
+async def _purge(ids: list[str] | None) -> dict[str, Any]:
+    accounts = [UUID(user_id) for user_id in ids] if ids is not None else None
+    # One engine for the run, created in its event loop (app/db/session.py).
+    async with worker_sessions() as sessions:
+        report = await account_deletion.purge_due(sessions, ids=accounts)
+    return asdict(report)
+
+{%- if use_celery %}
+
+
+@shared_task(ignore_result=True)
+def purge_deleted_accounts_task(ids: list[str] | None = None) -> dict[str, Any]:
+    """Purge the accounts whose grace period has passed (only ``ids`` when given)."""
+    return asyncio.run(_purge(ids))
+
+
+# Publishing retries of a purge request: bounded, as for the outbox (the schedule covers a miss).
+PUBLISH_RETRY_POLICY = {"max_retries": 2, "interval_start": 0, "interval_step": 0.5, "interval_max": 1}
+
+
+async def enqueue_purge(ids: list[str]) -> None:
+    """Queue the purge of ``ids`` (the publish blocks on the broker: off the event loop)."""
+    await asyncio.to_thread(
+        purge_deleted_accounts_task.apply_async, args=[ids], retry=True, retry_policy=PUBLISH_RETRY_POLICY
+    )
+
+{%- elif use_taskiq %}
+
+
+@broker.task
+async def purge_deleted_accounts_task(ids: list[str] | None = None) -> dict[str, Any]:
+    """Purge the accounts whose grace period has passed (only ``ids`` when given)."""
+    return await _purge(ids)
+
+
+async def enqueue_purge(ids: list[str]) -> None:
+    """Queue the purge of ``ids``."""
+    await asyncio.wait_for(purge_deleted_accounts_task.kiq(ids), ENQUEUE_TIMEOUT)
+
+{%- elif use_arq %}
+
+
+async def purge_deleted_accounts_task(ctx: dict[str, Any], ids: list[str] | None = None) -> dict[str, Any]:
+    """Purge the accounts whose grace period has passed (only ``ids`` when given)."""
+    return await _purge(ids)
+
+
+async def enqueue_purge(ids: list[str]) -> None:
+    """Queue the purge of ``ids``."""
+    from app.worker.arq_pool import get_arq_pool
+
+    pool = await asyncio.wait_for(get_arq_pool(), ENQUEUE_TIMEOUT)
+    await asyncio.wait_for(pool.enqueue_job("purge_deleted_accounts_task", ids), ENQUEUE_TIMEOUT)
+{%- endif %}
+{%- endif %}

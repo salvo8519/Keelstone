@@ -1,7 +1,8 @@
 import { AxiosError } from "axios"
 import { t } from "@/i18n"
 
-function extractErrorMessage(err: Error): string {
+// Keelstone: exported for screens that add to the message of an error (lib/accountDeletion.ts).
+export function extractErrorMessage(err: Error): string {
   if (err instanceof AxiosError) {
     const errDetail = (err.response?.data as any)?.detail
     if (Array.isArray(errDetail) && errDetail.length > 0) {

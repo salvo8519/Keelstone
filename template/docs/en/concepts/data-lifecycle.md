@@ -1,0 +1,134 @@
+# Data lifecycle: deleting an account
+
+An account is deleted in two phases: a request, which takes effect at once, and a purge, which
+removes the data after a grace period. The user and a platform administrator use the same path
+(`app/services/account_deletion.py`), so the outcome does not depend on who asked.
+
+## The request
+
+`DELETE /api/v1/users/me` (the user) and `DELETE /api/v1/admin/users/{id}` or
+`DELETE /api/v1/users/{id}` (a platform administrator) answer `202 Accepted` with the time of
+the request and the time from which the purge runs. Whoever asks proves their own identity
+again, with the rules of a change to their own account: the current password when the account
+has one, otherwise a sign-in within the last 5 minutes; the attempts count against the same
+limit per user. In one transaction:
+
+- the account is deactivated and its session version is raised, so every session ends, on
+  every device; the browser that asked is signed out;
+- `deletion_requested_at` records the request;
+- the pending invitations the user sent are deleted;
+- a notice is written to the [transactional outbox](outbox.md) and sent to the address of the
+  account: it states the date of the deletion and that an administrator can cancel it;
+- an audit entry records who asked.
+
+Either all of it is committed or none of it: the route never answers success unless the
+deletion is scheduled. A second request returns the schedule in force.
+
+The request is refused with `409 Conflict`, and the reason in `details.reason`:
+
+| Reason | When | What to do |
+| --- | --- | --- |
+| `administrator` | The account is a platform administrator's | Remove the role first |
+| `account_inactive` | The account is deactivated | Reactivate it first: a cancellation reactivates the account, and must not undo an administrator's deactivation |
+| `ownership_transfer_required` | The user is the only owner of organizations with other members (`details.organizations`) | Transfer their ownership first |
+
+During the grace period every way of signing in is refused with the reason
+`deletion_scheduled`: password, sign-in link, single sign-on (the login page shows the reason),
+and the renewal of a session. The API keys the user created are refused too. A deactivated
+account that is not scheduled for deletion keeps the reason `account_disabled`.
+
+A platform administrator cancels the request with `DELETE /api/v1/admin/users/{id}/deletion`
+(the user list shows the scheduled state and offers the action): the account is active again,
+its API keys work again and the user signs in as before. The cancellation is audited, and it is
+the only way back: editing the account to make it active is refused (409, with the address of
+the cancellation in `details.cancel`), and an account made active by other means is neither
+signed in nor purged while the request stands. A cancellation is possible until the purge of
+the account starts (`users.purge_started_at`, recorded and committed before the purge rewrites
+anything): from then on it is refused (409, `purge_started`), so the account never comes back
+with part of its audit history pseudonymised. The cancellation asks for no re-authentication:
+it is the safe direction, and it is audited. Nobody can impersonate an account scheduled for
+deletion (409).
+
+## The purge
+
+A scheduled job of the worker (every hour, on Taskiq, Celery and ARQ alike) purges the accounts
+whose grace period has passed, in batches, each account in a transaction of its own. The audit
+entries of the account are pseudonymised first, a page per transaction, so that a long history
+never makes one transaction outlast the job: a run that runs out of time stops there, and the
+next one continues where it stopped. A failure leaves the account whole (its audit entries
+already pseudonymised stay so) and the next run tries again; an interrupted run (a crash, a
+deploy) loses only the transaction in progress. The organizations of the account are locked at
+the start of its transaction, so the purges of two members of one organization decide one after
+the other who else owns it and whether anyone is left in it. The vectors of the deleted knowledge bases and documents
+are deleted by the worker after the commit, through outbox events written in the purge's
+transaction, and retried while the vector store does not answer: a rollback deletes no vector,
+and a collection or document that a knowledge base or a document uses again by then is left
+alone.
+Avatar files are removed before the commit; removing them again is harmless.
+
+An organization of which the user is still the only owner while it has other members (it
+gained them during the grace period) passes to another member: an active one not scheduled for
+deletion first, then the oldest admin, then the oldest member. The transfer is audited, with the user's pseudonym as actor.
+
+| Data | What the purge does |
+| --- | --- |
+| The account, its memberships, preferences, slash commands, ratings | Deleted |
+| Personal organization, and any organization of which the user is the only member | Deleted with its conversations (those kept after an earlier member's deletion included), knowledge bases, documents, vectors, API keys, invitations and files |
+| Private conversations | Deleted |
+| Conversations shared with other members of an organization that stays | Kept without their author, shown as a deleted user (`author_deleted`); links the user made to them are removed |
+| Files attached in the chat | Deleted; the messages stay without the attachment |
+| Personal knowledge bases | Deleted with their documents and vectors |
+| Knowledge bases and documents of organizations that stay | Kept |
+| API keys created by the user | Deleted |
+| Invitations sent by the user | Pending ones deleted (at the request); the others kept without their inviter |
+| Invitations received by the user | Pending ones deleted; the others kept, the address replaced by the user's pseudonym (also those accepted under an earlier address) |
+| Organizations created by the user that stay | Kept without their creator |
+| Audit log | Kept and pseudonymised (below) |
+| Outbox events of the user | Deleted, finished and abandoned ones included, except the pending notice of the deletion, which is still sent |
+| Avatar | Deleted |
+| Bytes of deleted files and documents | Removed by the daily storage cleanup |
+| Refresh tokens and counters in Redis | Expire by themselves; the raised session version already refuses them |
+
+A conversation kept without its author has no user, like a conversation of an API key. It never
+becomes one: the database rule that gives an organization's API keys its conversations without
+an author (`conversation_access` in `app/db/tenancy.py`) excludes those whose author was
+deleted, and no API key can create such a conversation. Only the members it was shared with
+keep reading it. When the last of them is gone (purged in turn, left the organization, removed
+from it, or gave the share up), the conversation is deleted in the same transaction.
+
+## Pseudonyms
+
+The audit log is kept, so that the trail of what happened stays verifiable. The user is
+replaced with one pseudonym per person: a UUID derived with HMAC-SHA256 from the account id under
+`AUDIT_PSEUDONYM_KEY`. The same person always gets the same pseudonym, so their entries stay
+linked to each other; without the key the pseudonym cannot be traced back to the account.
+
+- In every entry, the user as actor or as target, and every value of the details that is the
+  user's id or address, become the pseudonym. Values are compared whole, the address without
+  case: another person's address that contains the user's is left as it is.
+- In the entries about the user (as actor or target), the values of the personal keys of the
+  details (`full_name`, `email`, `target_email`, `new_email`, `previous_email`) become the
+  pseudonym whatever they are: no history of the addresses of an account is kept, so an
+  earlier address is found by its key.
+- The IP address of the user's own actions is removed. The address of an administrator acting
+  on the user, or acting as the user through an impersonation, is kept.
+
+Free text that quotes an address is not rewritten; the application does not write any.
+
+`AUDIT_PSEUDONYM_KEY` is a deployed secret like `SECRET_KEY`: required in staging and
+production, at least 32 characters. Do not rotate it: a new key gives the same person a new
+pseudonym, and the entries before and after the change no longer link.
+
+## Settings and operations
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `ACCOUNT_DELETION_GRACE_DAYS` | `30` | Days between the request and the purge (0 to 365) |
+| `AUDIT_PSEUDONYM_KEY` | stand-in, refused when deployed | Key of the pseudonyms |
+
+With `ACCOUNT_DELETION_GRACE_DAYS=0` the request asks the worker for the purge as soon as it is
+committed (best effort); when the broker cannot take the job, the hourly schedule purges the
+account. The notice is still sent: the purge keeps the pending notice of the deletion.
+
+The purge needs a running worker and its scheduler (`make dev` starts them). The log names a
+purged account by its pseudonym only (`account_purged`).

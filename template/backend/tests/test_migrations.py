@@ -117,8 +117,7 @@ class TestMigrations:
         )
         assert result.returncode == 0
         assert "(head)" in result.stdout, (
-            f"Current revision is not at head:\n"
-            f"stdout: {result.stdout}\nstderr: {result.stderr}"
+            f"Current revision is not at head:\nstdout: {result.stdout}\nstderr: {result.stderr}"
         )
 
     def test_the_migrated_users_table_guards_its_sessions(self):
@@ -130,7 +129,10 @@ class TestMigrations:
         from app.db.tenancy import POLICY_PREFIX
 
         up = subprocess.run(
-            [sys.executable, "-m", "alembic", "upgrade", "head"], capture_output=True, text=True, cwd="."
+            [sys.executable, "-m", "alembic", "upgrade", "head"],
+            capture_output=True,
+            text=True,
+            cwd=".",
         )
         assert up.returncode == 0, f"Migration upgrade failed:\n{up.stderr}"
         engine = create_engine(settings.DATABASE_URL_SYNC, connect_args={"connect_timeout": 5})
@@ -164,7 +166,9 @@ class TestMigrations:
 
     @staticmethod
     def _alembic(*args: str) -> None:
-        result = subprocess.run([sys.executable, "-m", "alembic", *args], capture_output=True, text=True, cwd=".")
+        result = subprocess.run(
+            [sys.executable, "-m", "alembic", *args], capture_output=True, text=True, cwd="."
+        )
         assert result.returncode == 0, f"alembic {' '.join(args)} failed:\n{result.stderr}"
 
     @staticmethod
@@ -233,3 +237,139 @@ class TestMigrations:
             # A failed assertion must not leave the shared database half migrated for the
             # tests that follow.
             self._alembic("upgrade", "head")
+
+    @staticmethod
+    def _sql(statement: str, **params: object) -> list:
+        from sqlalchemy import create_engine, text
+
+        from app.core.config import settings
+
+        engine = create_engine(settings.DATABASE_URL_SYNC, connect_args={"connect_timeout": 5})
+        try:
+            with engine.begin() as connection:
+                result = connection.execute(text(statement), params)
+                return list(result) if result.returns_rows else []
+        finally:
+            engine.dispose()
+
+    _REFERENCES = (
+        ("organizations", "created_by_user_id"),
+        ("organization_members", "invited_by_user_id"),
+        ("invitations", "invited_by_user_id"),
+        ("invitations", "accepted_by_user_id"),
+        ("conversation_shares", "shared_by"),
+    )
+
+    def _on_delete(self) -> dict[tuple[str, str], tuple[str, bool]]:
+        """ON DELETE action and nullability of the references k0012 changes."""
+        rows = self._sql(
+            "SELECT c.conrelid::regclass::text, a.attname, c.confdeltype, NOT a.attnotnull FROM pg_constraint c"
+            " JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1]"
+            " WHERE c.contype = 'f' AND c.confrelid = 'users'::regclass"
+        )
+        return {
+            (table, column): (action, nullable)
+            for table, column, action, nullable in rows
+            if (table, column) in self._REFERENCES
+        }
+
+    def test_account_deletion_migration_and_its_downgrade(self):
+        """Keelstone (issue #13, k0012): the references to a deleted account become NULL; the
+        downgrade removes what the previous schema cannot hold and restores the constraints."""
+        import uuid
+
+        # k0012 runs now, whatever state the shared database was left in.
+        self._alembic("upgrade", "head")
+        self._alembic("downgrade", "k0011_outbox_events")
+        self._alembic("upgrade", "head")
+        assert self._on_delete() == dict.fromkeys(self._REFERENCES, ("n", True))
+        rules = self._sql(
+            "SELECT with_check FROM pg_policies WHERE tablename = 'conversations' AND cmd = 'INSERT'"
+        )
+        assert len(rules) == 1 and "author_deleted" in rules[0][0]
+        users = [uuid.uuid4() for _ in range(2)]
+        kept_org, empty_org, conversation, kept, share, invitation = (
+            uuid.uuid4() for _ in range(6)
+        )
+        try:
+            for user in users:
+                self._sql(
+                    "INSERT INTO users (id, email, is_active, role, is_app_admin, deletion_requested_at)"
+                    " VALUES (:id, :email, false, 'user', false, now())",
+                    id=user,
+                    email=f"{user}@example.com",
+                )
+            for org in (kept_org, empty_org):
+                self._sql(
+                    "INSERT INTO organizations (id, name, slug, is_personal) VALUES (:id, 'o', :slug, false)",
+                    id=org,
+                    slug=str(org),
+                )
+            self._sql(
+                "INSERT INTO organization_members (id, organization_id, user_id, role) VALUES (:i, :o, :u, 'owner')",
+                i=uuid.uuid4(),
+                o=kept_org,
+                u=users[1],
+            )
+            self._sql(
+                "INSERT INTO invitations (id, organization_id, email, role, token, status, expires_at)"
+                " VALUES (:i, :o, 'x@example.com', 'member', :t, 'accepted', now())",
+                i=invitation,
+                o=kept_org,
+                t=uuid.uuid4().hex,
+            )
+            self._sql(
+                "INSERT INTO conversations (id, user_id, is_archived, is_demo) VALUES (:c, :u, false, false)",
+                c=conversation,
+                u=users[0],
+            )
+            self._sql(
+                "INSERT INTO conversations (id, is_archived, is_demo, author_deleted) VALUES (:c, false, false, true)",
+                c=kept,
+            )
+            self._sql(
+                "INSERT INTO conversation_shares (id, conversation_id, shared_with, permission) VALUES (:s, :c, :u, 'view')",
+                s=share,
+                c=conversation,
+                u=users[1],
+            )
+
+            self._alembic("downgrade", "k0011_outbox_events")
+
+            assert self._sql(
+                "SELECT id, created_by_user_id FROM organizations WHERE id IN (:a, :b)",
+                a=kept_org,
+                b=empty_org,
+            ) == [(kept_org, users[1])]
+            assert self._sql("SELECT id FROM invitations WHERE id = :i", i=invitation) == []
+            assert self._sql(
+                "SELECT id FROM conversations WHERE id IN (:a, :b)", a=conversation, b=kept
+            ) == [(conversation,)]
+            assert self._sql("SELECT id FROM conversation_shares WHERE id = :s", s=share) == []
+            assert self._sql(
+                "SELECT count(*) FROM information_schema.columns WHERE table_name = 'users'"
+                " AND column_name = 'deletion_requested_at'"
+            ) == [(0,)]
+            assert self._on_delete() == {
+                ("organizations", "created_by_user_id"): ("r", False),
+                ("organization_members", "invited_by_user_id"): ("a", True),
+                ("invitations", "invited_by_user_id"): ("a", False),
+                ("invitations", "accepted_by_user_id"): ("a", True),
+                ("conversation_shares", "shared_by"): ("c", False),
+            }
+            # The restored function does not read the column the downgrade removed.
+            self._sql("SELECT app_security.conversation_access(:c)", c=conversation)
+            # The insert rule of conversations is back without the removed column, and the
+            # cleanup function that read it is gone.
+            rules = self._sql(
+                "SELECT with_check FROM pg_policies WHERE tablename = 'conversations' AND cmd = 'INSERT'"
+            )
+            assert len(rules) == 1 and "author_deleted" not in rules[0][0]
+            assert self._sql(
+                "SELECT count(*) FROM pg_proc WHERE proname = 'drop_unread_kept_conversations'"
+            ) == [(0,)]
+        finally:
+            self._alembic("upgrade", "head")
+            self._sql("DELETE FROM conversations WHERE id IN (:a, :b)", a=conversation, b=kept)
+            self._sql("DELETE FROM organizations WHERE id IN (:a, :b)", a=kept_org, b=empty_org)
+            self._sql("DELETE FROM users WHERE id IN (:a, :b)", a=users[0], b=users[1])

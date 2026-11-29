@@ -1,0 +1,68 @@
+{%- if enable_rag and enable_teams and use_postgresql %}
+"""Deletion of vectors through the transactional outbox (Keelstone).
+
+The vector store has no transaction to share with the database. Work that deletes the rows of
+a knowledge base or of a document in a transaction (the purge of an account,
+app/services/account_deletion.py) writes these events in the same transaction instead of
+calling the store: the vectors are deleted by the worker once the rows are gone for good, and
+retried while the store does not answer. A rollback deletes nothing. Deleting what is already
+gone succeeds, so a repeated delivery is harmless. A collection or document a knowledge base or
+a document uses again when the event is delivered is left alone (the event is discarded).
+"""
+
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.repositories import knowledge_base_repo, rag_document_repo
+from app.services.outbox import NOTICE_MAX_ATTEMPTS, Delivery, Discard, EventKind, Send, enqueue
+from app.services.rag.vectorstore import build_vector_store
+
+COLLECTION_KIND = "vector_store.delete_collection"
+DOCUMENT_KIND = "vector_store.delete_document"
+
+
+async def delete_collection_later(db: AsyncSession, collection: str) -> UUID | None:
+    """Delete the collection ``collection`` once the transaction of ``db`` is committed."""
+    return await enqueue(db, COLLECTION_KIND, {"collection": collection})
+
+
+async def delete_document_later(db: AsyncSession, collection: str, document: str) -> UUID | None:
+    """Delete the vectors of ``document`` in ``collection`` once the transaction is committed."""
+    return await enqueue(db, DOCUMENT_KIND, {"collection": collection, "document": document})
+
+
+async def _prepare_collection(db: AsyncSession, delivery: Delivery) -> Send:
+    collection = delivery.payload["collection"]
+    # The name was free once the event was written: a knowledge base created since may use it.
+    if await knowledge_base_repo.get_by_collection_name(db, collection) is not None:
+        raise Discard("a knowledge base uses the collection again")
+
+    async def send() -> None:
+        store = build_vector_store()
+        if collection in await store.list_collections():
+            await store.delete_collection(collection)
+
+    return send
+
+
+async def _prepare_document(db: AsyncSession, delivery: Delivery) -> Send:
+    payload: dict[str, Any] = delivery.payload
+    if await rag_document_repo.vectors_in_use(db, payload["collection"], payload["document"]):
+        raise Discard("a document uses these vectors again")
+
+    async def send() -> None:
+        store = build_vector_store()
+        if payload["collection"] in await store.list_collections():
+            await store.delete_document(payload["collection"], payload["document"])
+
+    return send
+
+
+# Vectors that stay would be retrievable data of a deleted tenant: retried for days.
+EVENT_KINDS: dict[str, EventKind] = {
+    COLLECTION_KIND: EventKind(_prepare_collection, NOTICE_MAX_ATTEMPTS),
+    DOCUMENT_KIND: EventKind(_prepare_document, NOTICE_MAX_ATTEMPTS),
+}
+{%- endif %}

@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 import app.db.models  # noqa: F401  (registers every table on the metadata)
 from app.db.base import Base
 from app.db.tenancy import CLOSED_TABLES, POLICIES, TENANT_ROLE, UNISOLATED_TABLES, Principal, login_statements
-from tests.postgres import SegregatedDatabase, acting_as, require_postgres, segregated_database
+from tests.postgres import SegregatedDatabase, acting_as, insert_row, require_postgres, segregated_database
 
 pytestmark = pytest.mark.anyio
 
@@ -53,11 +53,7 @@ class World:
     objects: dict[str, uuid.UUID]
 
 
-async def _insert(session: AsyncSession, table: str, **values: object) -> uuid.UUID:
-    """A row with the model's defaults (Core insert applies them, raw SQL would not)."""
-    values.setdefault("id", uuid.uuid4())
-    await session.execute(Base.metadata.tables[table].insert().values(**values))
-    return values["id"]  # type: ignore[return-value]
+_insert = insert_row
 
 
 @pytest.fixture
@@ -375,6 +371,80 @@ async def test_an_api_key_sees_its_organization_and_no_personal_data(world: Worl
             await session.commit()
     assert await _ids(world, service, "conversations") == {created}
     assert await _ids(world, Principal(organization_id=world.org_b, service=True), "conversations") == set()
+
+
+async def test_a_conversation_without_its_deleted_author_is_not_a_service_conversation(world: World) -> None:
+    """Keelstone (issue #13): a conversation kept for the members it was shared with, after its
+    author's account was deleted, has no author like those of the API keys, and is not theirs."""
+    async with world.db.system() as s:
+        kept = await _insert(s, "conversations", organization_id=world.org_a, author_deleted=True, title="kept")
+        await _insert(s, "messages", conversation_id=kept, role="user", content="private words")
+        await _insert(s, "conversation_shares", conversation_id=kept, shared_with=world.a2, permission="view")
+        by_key = await _insert(s, "conversations", organization_id=world.org_a, title="key")
+        await s.commit()
+    service = Principal(organization_id=world.org_a, service=True)
+
+    assert await _ids(world, service, "conversations") == {by_key}
+    assert await _ids(world, service, "messages", "conversation_id") == set()
+    await _refused(world, service, "UPDATE conversations SET title = 'x' WHERE id = :c", c=kept)
+    await _refused(world, service, "DELETE FROM conversations WHERE id = :c", c=kept)
+    await _refused(world, service, "INSERT INTO messages (id, conversation_id, role, content) VALUES (:i, :c, 'user', 'x')",
+                   i=uuid.uuid4(), c=kept)
+    assert kept in await _ids(world, _user(world, world.a2, world.org_a), "conversations")
+    # Nor does an API key create one: the flag is set by the purge only.
+    with acting_as(service):
+        async with world.db.app() as session:
+            with pytest.raises(DBAPIError, match="row-level security"):
+                await _insert(session, "conversations", organization_id=world.org_a, author_deleted=True)
+                await session.commit()
+    # Nobody gives a conversation away by marking it: the flag is the system's, and an author
+    # cannot be kept with it.
+    owner = _user(world, world.a1, world.org_a)
+    await _refused(world, owner, "UPDATE conversations SET author_deleted = true WHERE id = :c", c=world.conv_a1)
+    with acting_as(owner):
+        async with world.db.app() as session:
+            with pytest.raises(DBAPIError, match=r"deleted_author_has_no_user|row-level security"):
+                await _insert(session, "conversations", user_id=world.a1, organization_id=world.org_a, author_deleted=True)
+                await session.commit()
+
+
+async def test_a_temporary_table_does_not_stand_in_for_a_table_of_the_rules(world: World) -> None:
+    """Keelstone (issue #13 review): the rules' functions run with the owner's rights; a temporary
+    table of the application login named like one of their tables must not be read instead."""
+    outsider = _user(world, world.c)
+    with acting_as(outsider):
+        async with world.db.app() as session:
+            await session.execute(text(
+                "CREATE TEMPORARY TABLE organization_members (organization_id uuid, user_id uuid, role text)"
+            ))
+            await session.execute(
+                text("INSERT INTO pg_temp.organization_members VALUES (:o, :u, 'owner')"),
+                {"o": world.org_b, "u": world.c},
+            )
+            await session.execute(text(
+                "CREATE TEMPORARY TABLE conversation_shares (conversation_id uuid, shared_with uuid, permission text)"
+            ))
+            visible = set(
+                (await session.execute(text(f'SELECT id FROM "{world.db.schema}".organizations'))).scalars()
+            )
+            security = f'"{world.db.schema}_security"'
+            cleaned = await session.scalar(text(f"SELECT {security}.drop_unread_kept_conversations()"))
+            await session.rollback()
+    assert world.org_b not in visible, "a forged membership opened another organization"
+    assert cleaned == 0
+    async with world.db.system() as s:
+        kept = await _insert(s, "conversations", organization_id=world.org_a, author_deleted=True, title="kept")
+        await _insert(s, "conversation_shares", conversation_id=kept, shared_with=world.a2, permission="view")
+        await s.commit()
+    with acting_as(outsider):
+        async with world.db.app() as session:
+            await session.execute(text("CREATE TEMPORARY TABLE organization_members (organization_id uuid, user_id uuid)"))
+            security = f'"{world.db.schema}_security"'
+            await session.scalar(text(f"SELECT {security}.drop_unread_kept_conversations()"))
+            await session.commit()
+    assert await _system(world, "SELECT id FROM conversations WHERE id = :c", c=kept) == [(kept,)], (
+        "an empty temporary table hid every reader and deleted a conversation that is read"
+    )
 
 
 # --- Ownership and privileges cannot be rewritten ----------------------------------------

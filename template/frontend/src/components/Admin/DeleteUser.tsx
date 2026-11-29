@@ -4,6 +4,7 @@ import { useState } from "react"
 import { useForm } from "react-hook-form"
 
 import { UsersService } from "@/client"
+import { IdentityProof } from "@/components/UserSettings/IdentityProof"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -15,10 +16,18 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu"
+import { Form } from "@/components/ui/form"
 import { LoadingButton } from "@/components/ui/loading-button"
+import useAuth from "@/hooks/useAuth"
 import useCustomToast from "@/hooks/useCustomToast"
 import { t } from "@/i18n"
+import {
+  deletionRefusal,
+  deletionScheduledMessage,
+} from "@/lib/accountDeletion"
 import { handleError } from "@/utils"
+
+type FormData = { current_password: string }
 
 interface DeleteUserProps {
   id: string
@@ -29,27 +38,38 @@ const DeleteUser = ({ id, onSuccess }: DeleteUserProps) => {
   const [isOpen, setIsOpen] = useState(false)
   const queryClient = useQueryClient()
   const { showSuccessToast, showErrorToast } = useCustomToast()
-  const { handleSubmit } = useForm()
-
-  const deleteUser = async (id: string) => {
-    await UsersService.deleteUserById({ path: { user_id: id } })
-  }
+  const form = useForm<FormData>({ defaultValues: { current_password: "" } })
+  const { user: currentUser } = useAuth()
+  // Keelstone: the administrator proves their own identity again, as for their own account:
+  // the current password, or a recent sign-in for an account of single sign-on only.
+  const hasPassword = currentUser?.has_password ?? true
 
   const mutation = useMutation({
-    mutationFn: deleteUser,
-    onSuccess: () => {
-      showSuccessToast(t("The user was deleted successfully"))
+    mutationFn: (data: FormData) =>
+      UsersService.deleteUserById({
+        path: { user_id: id },
+        body: { current_password: hasPassword ? data.current_password : null },
+      }),
+    // Keelstone: the deletion is scheduled (202), on the same path as the user's own request.
+    onSuccess: ({ data }) => {
+      showSuccessToast(deletionScheduledMessage(data))
       setIsOpen(false)
       onSuccess()
     },
-    onError: handleError.bind(showErrorToast),
+    onError: (err: Error) => {
+      const refusal = deletionRefusal(err)
+      if (refusal) showErrorToast(refusal)
+      else handleError.call(showErrorToast, err)
+    },
     onSettled: () => {
+      // The password is asked again for every attempt, never kept in the form.
+      form.resetField("current_password")
       queryClient.invalidateQueries()
     },
   })
 
-  const onSubmit = async () => {
-    mutation.mutate(id)
+  const onSubmit = (data: FormData) => {
+    mutation.mutate(data)
   }
 
   return (
@@ -63,31 +83,46 @@ const DeleteUser = ({ id, onSuccess }: DeleteUserProps) => {
         {t("Delete User")}
       </DropdownMenuItem>
       <DialogContent className="sm:max-w-md">
-        <form onSubmit={handleSubmit(onSubmit)}>
-          <DialogHeader>
-            <DialogTitle>{t("Delete User")}</DialogTitle>
-            <DialogDescription>
-              {t(
-                "The user and all their data will be permanently deleted. This action cannot be undone.",
-              )}
-            </DialogDescription>
-          </DialogHeader>
+        <Form {...form}>
+          <form onSubmit={form.handleSubmit(onSubmit)}>
+            <DialogHeader>
+              <DialogTitle>{t("Delete User")}</DialogTitle>
+              <DialogDescription>
+                {t(
+                  "The user is deactivated at once and signed out everywhere. Their data is deleted after the grace period; until then the deletion can be cancelled.",
+                )}
+              </DialogDescription>
+            </DialogHeader>
 
-          <DialogFooter className="mt-4">
-            <DialogClose asChild>
-              <Button variant="outline" disabled={mutation.isPending}>
-                {t("Cancel")}
-              </Button>
-            </DialogClose>
-            <LoadingButton
-              variant="destructive"
-              type="submit"
-              loading={mutation.isPending}
-            >
-              {t("Delete")}
-            </LoadingButton>
-          </DialogFooter>
-        </form>
+            <div className="mt-4">
+              <IdentityProof
+                control={form.control}
+                name="current_password"
+                hasPassword={hasPassword}
+                description={t("Your own password, required to delete a user.")}
+                signInAgainHint={t(
+                  "Your account signs in through single sign-on: if you signed in more than 5 minutes ago, sign out and sign in again before deleting a user.",
+                )}
+                testId="delete-user-current-password-input"
+              />
+            </div>
+
+            <DialogFooter className="mt-4">
+              <DialogClose asChild>
+                <Button variant="outline" disabled={mutation.isPending}>
+                  {t("Cancel")}
+                </Button>
+              </DialogClose>
+              <LoadingButton
+                variant="destructive"
+                type="submit"
+                loading={mutation.isPending}
+              >
+                {t("Delete")}
+              </LoadingButton>
+            </DialogFooter>
+          </form>
+        </Form>
       </DialogContent>
     </Dialog>
   )

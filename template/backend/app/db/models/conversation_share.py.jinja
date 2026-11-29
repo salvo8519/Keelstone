@@ -40,11 +40,12 @@ class ConversationShare(SQLModel, table=True):
             index=True,
         ),
     )
-    shared_by: uuid.UUID = Field(
+    shared_by: uuid.UUID | None = Field(
+        default=None,
         sa_column=Column(
             PG_UUID(as_uuid=True),
-            ForeignKey("users.id", ondelete="CASCADE"),
-            nullable=False,
+            ForeignKey("users.id", ondelete="SET NULL"),
+            nullable=True,
         ),
     )
     shared_with: uuid.UUID | None = Field(
@@ -98,10 +99,12 @@ class ConversationShare(Base):
         nullable=False,
         index=True,
     )
-    shared_by: Mapped[uuid.UUID] = mapped_column(
+    # Keelstone: NULL once the account that shared it is deleted; the share stays with the
+    # conversation, kept for its members (app/services/account_deletion.py).
+    shared_by: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
-        ForeignKey("users.id", ondelete="CASCADE"),
-        nullable=False,
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
     )
     shared_with: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
