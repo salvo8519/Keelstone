@@ -198,8 +198,7 @@ spiega il metodo.
 
 Keelstone, pronuncia /ˈkiːl.stoʊn/ (circa "kiil-stoun"), unisce la chiglia (*keel*), la trave
 che regge la nave, e la chiave di volta (*keystone*), la pietra che tiene insieme l'arco: la
-parte su cui poggia ogni servizio generato. Fino a novembre 2026 il progetto si chiamava
-Keelson; il nome è cambiato perché un altro progetto Python lo usa già.
+parte su cui poggia ogni servizio generato.
 
 ## Licenza
 
