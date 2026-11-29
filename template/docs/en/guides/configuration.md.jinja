@@ -49,7 +49,7 @@ secret is weak, and names the settings to change. The secrets checked are those 
 A word that occurs by chance inside a random key covers a small share of it: keys issued by
 providers (Stripe, AWS) and generated values are accepted.
 
-`SECRET_KEY` and each `DATA_ENCRYPTION_KEYS` entry need 32 characters in every environment.
+`SECRET_KEY`, `AUDIT_PSEUDONYM_KEY` and each `DATA_ENCRYPTION_KEYS` entry need 32 characters in every environment.
 {%- if enable_file_storage %}
 `cmd garage-bootstrap` applies the same rule to `GARAGE_ADMIN_TOKEN` and `GARAGE_RPC_SECRET`,
 and the API does not start until it succeeds.
@@ -124,6 +124,7 @@ docker compose --env-file backend/.env -f docker-compose.prod.yml exec db sh -c 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `SECRET_KEY` | (insecure default) | JWT signing key. **Must** be changed in production. Generate with: `openssl rand -hex 32` |
+| `AUDIT_PSEUDONYM_KEY` | (insecure default) | Key of the pseudonyms that replace a deleted account in the audit log. **Must** be changed in production, and never rotated afterwards. Generate with: `openssl rand -hex 32` |
 | `DATA_ENCRYPTION_KEYS` | (empty) | Keys for secrets stored in the database (connector credentials, MCP tokens), newest first, comma separated. Required in production; separate from `SECRET_KEY`. To rotate, put a new key in front: older values still decrypt |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | `30` | Access token lifetime |
 | `REFRESH_TOKEN_EXPIRE_MINUTES` | `10080` | Refresh token lifetime (7 days) |

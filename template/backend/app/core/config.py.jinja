@@ -64,6 +64,8 @@ SECRETS_WHEN_DEPLOYED = (
     # Qdrant, where it is the vector store: without a key, any container that reaches it reads
     # and writes the vectors of every tenant (the production stack starts it with this key).
     "QDRANT_API_KEY",
+    # Derives the pseudonyms of deleted accounts in the audit log (app/services/account_deletion.py).
+    "AUDIT_PSEUDONYM_KEY",
     "POSTGRES_PASSWORD",
     "POSTGRES_APP_PASSWORD",
     "CHANNEL_ENCRYPTION_KEY",
@@ -1087,6 +1089,23 @@ class Settings(BaseSettings):
     # Keelstone: days a finished event of the transactional outbox is kept (app/services/outbox.py).
     # A privacy parameter: events name e-mail addresses. Pending events are kept until finished.
     OUTBOX_RETENTION_DAYS: int = Field(default=7, ge=1, le=365)
+
+    # Keelstone: days between the request to delete an account and its purge
+    # (app/services/account_deletion.py). The account is inactive meanwhile and an administrator
+    # can cancel the request; 0 purges it as soon as the worker runs.
+    ACCOUNT_DELETION_GRACE_DAYS: int = Field(default=30, ge=0, le=365)
+    # Keelstone: key of the pseudonyms that replace a deleted account in the audit log and in the
+    # invitations it received: one pseudonym per account, derived with HMAC-SHA256, so the
+    # records stay linkable without naming the person. Never rotated: a new key gives the same
+    # person a new pseudonym. Generate with: openssl rand -hex 32
+    AUDIT_PSEUDONYM_KEY: str = "change-me-in-production-use-openssl-rand-hex-32"
+
+    @field_validator("AUDIT_PSEUDONYM_KEY")
+    @classmethod
+    def validate_audit_pseudonym_key(cls, v: str) -> str:
+        if len(v) < MIN_SIGNING_KEY_LENGTH:
+            raise ValueError(f"AUDIT_PSEUDONYM_KEY must be at least {MIN_SIGNING_KEY_LENGTH} characters long")
+        return v
 {%- endif %}
 
 {%- if enable_cors %}

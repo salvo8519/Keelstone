@@ -4,7 +4,7 @@
 # ruff: noqa: I001 - Imports structured for Jinja2 template conditionals
 {%- endif %}
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 # UserService methods are async for every database, so mock them with AsyncMock.
@@ -25,6 +25,7 @@ from app.api.deps import get_redis
 from app.core.config import settings
 from app.core.exceptions import NotFoundError
 from app.main import app
+from app.services.account_deletion import DeletionSchedule
 
 
 class MockUser:
@@ -78,6 +79,13 @@ def mock_user_service(mock_user: MockUser) -> MagicMock:
     service.change_password = ServiceMock(return_value=None)
     service.confirm_identity = ServiceMock(return_value=None)
     service.register = ServiceMock(return_value=mock_user)
+    now = datetime.now(UTC)
+    service.request_deletion = ServiceMock(
+        return_value=DeletionSchedule(mock_user.id, now, now + timedelta(days=30))
+    )
+    service.request_deletion_by_admin = ServiceMock(
+        return_value=DeletionSchedule(mock_user.id, now, now + timedelta(days=30))
+    )
     service.create = ServiceMock(return_value=mock_user)
     service.delete = ServiceMock(return_value=mock_user)
     return service
@@ -205,19 +213,13 @@ async def test_delete_own_account(
     response = await auth_client.request(
         "DELETE", f"{settings.API_V1_STR}/users/me", json={"current_password": "old-password-1"}
     )
-    assert response.status_code == 204
+    # Keelstone: scheduled, not done (tests/test_account_deletion_postgres.py checks the rest).
+    assert response.status_code == 202
+    assert response.json()["status"] == "scheduled"
     # Keelstone: the identity is proved again first (the database tests check the refusals).
     mock_user_service.confirm_identity.assert_awaited_once_with(mock_user, "old-password-1", None)
-    mock_user_service.delete.assert_awaited_once()
-
-
-@pytest.mark.anyio
-async def test_administrator_cannot_delete_own_account(
-    superuser_client: AsyncClient, mock_user_service: MagicMock
-):
-    response = await superuser_client.delete(f"{settings.API_V1_STR}/users/me")
-    assert response.status_code == 400
-    mock_user_service.delete.assert_not_called()
+    mock_user_service.request_deletion.assert_awaited_once()
+    assert mock_user_service.request_deletion.await_args.kwargs["actor_id"] == mock_user.id
 
 
 @pytest.mark.anyio
@@ -311,8 +313,9 @@ async def test_delete_user_by_id(
     response = await superuser_client.delete(
         f"{settings.API_V1_STR}/users/{mock_user.id}"
     )
-    assert response.status_code == 204
-    mock_user_service.delete.assert_called_once()
+    assert response.status_code == 202
+    # Keelstone: the administrator proves their identity again (tests/test_account_deletion_postgres.py).
+    mock_user_service.request_deletion_by_admin.assert_awaited_once()
 
 
 @pytest.mark.anyio
@@ -322,7 +325,7 @@ async def test_delete_user_by_id_not_found(
 ):
     """Test deleting non-existent user."""
 
-    mock_user_service.delete = ServiceMock(
+    mock_user_service.request_deletion_by_admin = ServiceMock(
         side_effect=NotFoundError(message="User not found")
     )
 

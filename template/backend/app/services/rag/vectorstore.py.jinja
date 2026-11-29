@@ -520,3 +520,19 @@ class PgVectorStore(BaseVectorStore):
             )
             return [row[0].removeprefix(self.TABLE_PREFIX) for row in result.fetchall()]
 {%- endif %}
+
+
+def build_vector_store() -> BaseVectorStore:
+    """Keelstone: the vector store of the project, for the work done outside a request (the
+    workers, the deletion of vectors through the outbox: app/services/vector_cleanup.py)."""
+    from app.core.config import settings as project_settings
+    from app.services.rag.embeddings import EmbeddingService as Embeddings
+
+    rag = project_settings.rag
+{%- if use_qdrant %}
+    return QdrantVectorStore(settings=rag, embedding_service=Embeddings(settings=rag))
+{%- elif use_pgvector %}
+    return PgVectorStore(settings=rag, embedding_service=Embeddings(settings=rag))
+{%- else %}
+    raise NotImplementedError("no vector store is configured")
+{%- endif %}

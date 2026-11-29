@@ -35,9 +35,6 @@ msgstr "API key non trovata"
 msgid "API key revoked or expired"
 msgstr "API key revocata o scaduta"
 
-msgid "Account is disabled"
-msgstr "L'account è disabilitato"
-
 msgid "Admin can only assign Member or Viewer roles"
 msgstr "Un Admin può assegnare solo i ruoli Member o Viewer"
 
@@ -49,9 +46,6 @@ msgstr "Un Admin non può rimuovere un altro Admin"
 
 msgid "Admin privileges required"
 msgstr "Servono i privilegi di amministratore"
-
-msgid "Administrators cannot delete their own account"
-msgstr "Gli amministratori non possono eliminare il proprio account"
 
 msgid "An unexpected error occurred"
 msgstr "Si è verificato un errore imprevisto"
@@ -497,3 +491,55 @@ msgstr "{count} ore"
 #, python-brace-format
 msgid "{count} minutes"
 msgstr "{count} minuti"
+
+msgid "No deletion is scheduled for this account"
+msgstr "Per questo account non è programmata alcuna eliminazione"
+
+msgid ""
+"This account is scheduled for deletion. An administrator can cancel the "
+"deletion."
+msgstr ""
+"L'eliminazione di questo account è programmata. Un amministratore può "
+"annullarla."
+
+msgid ""
+"Transfer the ownership of your organizations with other members before "
+"deleting the account"
+msgstr ""
+"Trasferisci la proprietà delle tue organizzazioni con altri membri prima "
+"di eliminare l'account"
+
+msgid "The request conflicts with the current state"
+msgstr "La richiesta è in conflitto con lo stato attuale"
+
+msgid "A deactivated account cannot be scheduled for deletion: reactivate it first"
+msgstr ""
+"Non si può programmare l'eliminazione di un account disattivato: prima "
+"riattivalo"
+
+msgid ""
+"The deletion of this account is scheduled: cancel the deletion to "
+"reactivate it"
+msgstr ""
+"L'eliminazione di questo account è programmata: annulla l'eliminazione "
+"per riattivarlo"
+
+msgid "API key suspended: its creator's account is scheduled for deletion"
+msgstr ""
+"Chiave API sospesa: l'eliminazione dell'account che l'ha creata è "
+"programmata"
+
+msgid "Remove the administrator role before deleting this account"
+msgstr "Rimuovi il ruolo di amministratore prima di eliminare questo account"
+
+msgid "This account is scheduled for deletion: it cannot be impersonated"
+msgstr ""
+"L'eliminazione di questo account è programmata: non è possibile "
+"impersonarlo"
+
+msgid ""
+"The purge of this account has started: the deletion can no longer be "
+"cancelled"
+msgstr ""
+"La cancellazione definitiva di questo account è iniziata: l'eliminazione "
+"non può più essere annullata"

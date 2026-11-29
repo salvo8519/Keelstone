@@ -55,6 +55,14 @@ class AlreadyExistsError(AppException):
     status_code = 409
 
 
+class ConflictError(AppException):
+    """Keelstone: the request conflicts with the current state of the resource (409)."""
+
+    message = "The request conflicts with the current state"
+    code = "CONFLICT"
+    status_code = 409
+
+
 class ValidationError(AppException):
     """Validation error (422)."""
 

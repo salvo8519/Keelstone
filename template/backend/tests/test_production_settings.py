@@ -15,8 +15,8 @@ import pytest
 from pydantic import ValidationError
 
 from app.core.config import (
-    MAX_DEPLOYED_ACCESS_TOKEN_MINUTES,
     DEPLOYED_KEY_IDS,
+    MAX_DEPLOYED_ACCESS_TOKEN_MINUTES,
     MIN_DEPLOYED_KEY_ID_LENGTH,
     MIN_DEPLOYED_SECRET_DISTINCT_CHARACTERS,
     MIN_DEPLOYED_SECRET_LENGTH,
@@ -49,7 +49,9 @@ ENV_EXAMPLE = Path(__file__).resolve().parents[1] / ".env.example"
 # Published with the project, outside the backend image: the settings keep a copy of its values.
 GARAGE_DEVELOPMENT_ENV = Path(__file__).resolve().parents[2] / "garage" / "development.env"
 DEPLOYED_SECRETS = tuple(name for name in SECRETS_WHEN_DEPLOYED if name in Settings.model_fields)
-OPTIONAL_SECRETS = tuple(name for name in OPTIONAL_SECRETS_WHEN_DEPLOYED if name in Settings.model_fields)
+OPTIONAL_SECRETS = tuple(
+    name for name in OPTIONAL_SECRETS_WHEN_DEPLOYED if name in Settings.model_fields
+)
 
 
 def _example_secrets() -> dict[str, str]:
@@ -63,6 +65,10 @@ def _example_secrets() -> dict[str, str]:
     return values
 
 
+# Secrets validated for their length in every environment, before the deployed-secret rule.
+KEYS_WITH_A_LENGTH_CHECK = ("SECRET_KEY", "AUDIT_PSEUDONYM_KEY")
+
+
 def _refused_by_the_rule(name: str) -> str:
     """The refusal of the deployed-secret rule for this setting alone, as a pattern."""
     return rf"(?<![A-Z0-9_]){name} {re.escape(WEAK_SECRET_RULE)}"
@@ -71,13 +77,13 @@ def _refused_by_the_rule(name: str) -> str:
 def _assert_refused_by_the_rule(name: str, value: str) -> None:
     """The rule refuses the value, and the start fails with the rule's own message.
 
-    SECRET_KEY has a stricter length check of its own (MIN_SIGNING_KEY_LENGTH), which runs
-    first and stops the validation: for a shorter value that message is the one shown, and
-    ``is_weak_secret`` proves the rule.
+    SECRET_KEY and AUDIT_PSEUDONYM_KEY have a stricter length check of their own
+    (MIN_SIGNING_KEY_LENGTH), which runs first and stops the validation: for a shorter value
+    that message is the one shown, and ``is_weak_secret`` proves the rule.
     """
     assert is_weak_secret(value), value
-    if name == "SECRET_KEY" and len(value.strip()) < MIN_SIGNING_KEY_LENGTH:
-        match = f"SECRET_KEY must be at least {MIN_SIGNING_KEY_LENGTH} characters"
+    if name in KEYS_WITH_A_LENGTH_CHECK and len(value.strip()) < MIN_SIGNING_KEY_LENGTH:
+        match = f"{name} must be at least {MIN_SIGNING_KEY_LENGTH} characters"
     else:
         match = _refused_by_the_rule(name)
     with pytest.raises(ValidationError, match=match):
@@ -89,6 +95,7 @@ def _production(environment: str = "production", **overrides: object) -> Setting
         "ENVIRONMENT": environment,
         "SECRET_KEY": secrets.token_hex(32),
         "API_KEY": secrets.token_hex(32),
+        "AUDIT_PSEUDONYM_KEY": secrets.token_hex(32),
         "POSTGRES_PASSWORD": secrets.token_hex(24),
         "POSTGRES_APP_PASSWORD": secrets.token_hex(24),
         "DATA_ENCRYPTION_KEYS": [secrets.token_hex(32)],
@@ -129,7 +136,9 @@ def test_production_refuses_a_development_default(name: str) -> None:
         "Change Me",
     ],
 )
-def test_deployed_environments_refuse_stand_in_database_passwords(environment: str, value: str) -> None:
+def test_deployed_environments_refuse_stand_in_database_passwords(
+    environment: str, value: str
+) -> None:
     with pytest.raises(ValidationError, match="POSTGRES_PASSWORD"):
         _production(environment, POSTGRES_PASSWORD=value)
 
@@ -144,11 +153,15 @@ def test_the_values_of_env_example_do_not_start_in_production() -> None:
 
 @pytest.mark.parametrize("environment", ["local", "development"])
 def test_development_accepts_stand_ins(environment: str) -> None:
-    settings = _production(environment, POSTGRES_PASSWORD="postgres", API_KEY="change-me-in-production")
-    assert settings.ENVIRONMENT == environment
+    settings = _production(
+        environment, POSTGRES_PASSWORD="postgres", API_KEY="change-me-in-production"
+    )
+    assert environment == settings.ENVIRONMENT
 
 
-@pytest.mark.parametrize("value", ["CHANGE_ME_IN_PRODUCTION", "CHANGE_ME", "change_this", "change.me"])
+@pytest.mark.parametrize(
+    "value", ["CHANGE_ME_IN_PRODUCTION", "CHANGE_ME", "change_this", "change.me"]
+)
 def test_stand_ins_are_recognised_in_any_spelling(value: str) -> None:
     assert is_placeholder_secret(value)
 
@@ -160,17 +173,21 @@ def test_random_secrets_are_not_stand_ins() -> None:
 
 def _env_values(path: Path) -> set[str]:
     lines = path.read_text(encoding="utf-8").splitlines()
-    return {line.partition("=")[2].strip() for line in lines if "=" in line and not line.startswith("#")}
+    return {
+        line.partition("=")[2].strip() for line in lines if "=" in line and not line.startswith("#")
+    }
 
 
 def test_the_published_development_secrets_are_those_of_the_garage_file() -> None:
     """The backend image lacks garage/development.env: its copy must follow the file."""
-    assert PUBLISHED_DEVELOPMENT_SECRETS == _env_values(GARAGE_DEVELOPMENT_ENV)
+    assert _env_values(GARAGE_DEVELOPMENT_ENV) == PUBLISHED_DEVELOPMENT_SECRETS
 
 
 @pytest.mark.parametrize("name", [*DEPLOYED_SECRETS, *OPTIONAL_SECRETS])
 @pytest.mark.parametrize("value", sorted(PUBLISHED_DEVELOPMENT_SECRETS))
-def test_deployed_environments_refuse_the_published_development_secrets(name: str, value: str) -> None:
+def test_deployed_environments_refuse_the_published_development_secrets(
+    name: str, value: str
+) -> None:
     _assert_refused_by_the_rule(name, value)
 
 
@@ -275,7 +292,10 @@ def _strong_but_short(length: int) -> str:
     return value
 
 
-@pytest.mark.parametrize("name", [name for name in (*DEPLOYED_SECRETS, *OPTIONAL_SECRETS) if name not in DEPLOYED_KEY_IDS])
+@pytest.mark.parametrize(
+    "name",
+    [name for name in (*DEPLOYED_SECRETS, *OPTIONAL_SECRETS) if name not in DEPLOYED_KEY_IDS],
+)
 @pytest.mark.parametrize("length", [16, MIN_DEPLOYED_SECRET_LENGTH - 1])
 def test_secrets_of_16_to_31_characters_are_refused(name: str, length: int) -> None:
     """The minimum is 32 for every secret but the access key ids: 16 characters, accepted
@@ -301,7 +321,10 @@ def test_secret_key_weak_values_are_refused_by_one_check_or_the_other(value: str
 def test_secrets_at_the_minimum_strength_start() -> None:
     # 32 characters, eight distinct, few neighbours on the keyboard, no repeated piece.
     value = "aqzmwkxpzkxpmwqapxwakqmzmpaxkwzq"
-    assert (len(value), len(set(value))) == (MIN_DEPLOYED_SECRET_LENGTH, MIN_DEPLOYED_SECRET_DISTINCT_CHARACTERS)
+    assert (len(value), len(set(value))) == (
+        MIN_DEPLOYED_SECRET_LENGTH,
+        MIN_DEPLOYED_SECRET_DISTINCT_CHARACTERS,
+    )
     assert not is_weak_secret(value)
     names = [name for name in (*DEPLOYED_SECRETS, *OPTIONAL_SECRETS) if name != "SECRET_KEY"]
     assert _production(**dict.fromkeys(names, value)).ENVIRONMENT == "production"
@@ -334,7 +357,9 @@ KEY_ID_FORMATS: dict[str, Callable[[], str]] = {
 @pytest.mark.parametrize("fmt", sorted(SECRET_FORMATS))
 def test_generated_and_provider_secrets_are_never_refused(fmt: str) -> None:
     """A real key must start: no check of the rule may refuse one by chance."""
-    refused = [value for value in (SECRET_FORMATS[fmt]() for _ in range(3000)) if is_weak_secret(value)]
+    refused = [
+        value for value in (SECRET_FORMATS[fmt]() for _ in range(3000)) if is_weak_secret(value)
+    ]
     assert refused == []
 
 
@@ -361,7 +386,9 @@ def test_a_well_known_word_inside_a_random_key_is_not_refused() -> None:
     assert not is_weak_secret(_random(_BASE62, 20) + "password" + _random(_BASE62, 20))
 
 
-@pytest.mark.parametrize("vendor", ["stripe secret key", "base64 of 32 bytes", "aws secret access key"])
+@pytest.mark.parametrize(
+    "vendor", ["stripe secret key", "base64 of 32 bytes", "aws secret access key"]
+)
 def test_three_x_inside_a_real_key_is_not_a_stand_in(vendor: str) -> None:
     value = SECRET_FORMATS[vendor]()
     middle = len(value) // 2
@@ -371,7 +398,17 @@ def test_three_x_inside_a_real_key_is_not_a_stand_in(vendor: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "value", ["sk_test_xxx", "whsec_xxx", "re_xxx", "pk_test_xxx", "xxx", "XXXXXXXX", "pnu_" + "x" * 20, "token.xxxx"]
+    "value",
+    [
+        "sk_test_xxx",
+        "whsec_xxx",
+        "re_xxx",
+        "pk_test_xxx",
+        "xxx",
+        "XXXXXXXX",
+        "pnu_" + "x" * 20,
+        "token.xxxx",
+    ],
 )
 def test_x_stand_ins_are_refused(value: str) -> None:
     assert is_placeholder_secret(value)
@@ -383,6 +420,7 @@ def test_the_deployed_secret_lists_are_the_expected_ones() -> None:
         "SECRET_KEY",
         "API_KEY",
         "QDRANT_API_KEY",
+        "AUDIT_PSEUDONYM_KEY",
         "POSTGRES_PASSWORD",
         "POSTGRES_APP_PASSWORD",
         "CHANNEL_ENCRYPTION_KEY",
@@ -407,11 +445,20 @@ def test_every_setting_named_like_a_secret_is_checked_or_exempted() -> None:
     """A new secret setting must join a list of the rule or be exempted with a reason."""
     from app.core.logging import is_secret_name
 
-    accounted = {*SECRETS_WHEN_DEPLOYED, *OPTIONAL_SECRETS_WHEN_DEPLOYED, *SECRETS_NOT_CHECKED_WHEN_DEPLOYED}
+    accounted = {
+        *SECRETS_WHEN_DEPLOYED,
+        *OPTIONAL_SECRETS_WHEN_DEPLOYED,
+        *SECRETS_NOT_CHECKED_WHEN_DEPLOYED,
+    }
     accounted.add("DATA_ENCRYPTION_KEYS")
-    unaccounted = sorted(name for name in Settings.model_fields if is_secret_name(name) and name not in accounted)
+    unaccounted = sorted(
+        name for name in Settings.model_fields if is_secret_name(name) and name not in accounted
+    )
     assert unaccounted == []
-    assert not set(SECRETS_NOT_CHECKED_WHEN_DEPLOYED) & {*SECRETS_WHEN_DEPLOYED, *OPTIONAL_SECRETS_WHEN_DEPLOYED}
+    assert not set(SECRETS_NOT_CHECKED_WHEN_DEPLOYED) & {
+        *SECRETS_WHEN_DEPLOYED,
+        *OPTIONAL_SECRETS_WHEN_DEPLOYED,
+    }
     assert all(SECRETS_NOT_CHECKED_WHEN_DEPLOYED.values()), "every exemption states its reason"
 
 
@@ -454,15 +501,22 @@ def test_deployed_environments_refuse_long_lived_access_tokens(environment: str)
 
 def test_env_example_access_token_lifetime_is_the_default_and_within_the_limit() -> None:
     lines = ENV_EXAMPLE.read_text(encoding="utf-8").splitlines()
-    value = next(line.partition("=")[2] for line in lines if line.startswith("ACCESS_TOKEN_EXPIRE_MINUTES="))
+    value = next(
+        line.partition("=")[2] for line in lines if line.startswith("ACCESS_TOKEN_EXPIRE_MINUTES=")
+    )
     assert int(value) == Settings.model_fields["ACCESS_TOKEN_EXPIRE_MINUTES"].default
     assert int(value) <= MAX_DEPLOYED_ACCESS_TOKEN_MINUTES
 
 
 @pytest.mark.parametrize("document", ["ENV_VARS.md", "docs/en/guides/configuration.md"])
 def test_the_documented_minimums_are_those_of_the_rule(document: str) -> None:
-    text = " ".join((Path(__file__).resolve().parents[2] / document).read_text(encoding="utf-8").split())
-    assert f"at least {MIN_DEPLOYED_SECRET_LENGTH} characters, {MIN_DEPLOYED_SECRET_DISTINCT_CHARACTERS} of them different" in text
+    text = " ".join(
+        (Path(__file__).resolve().parents[2] / document).read_text(encoding="utf-8").split()
+    )
+    assert (
+        f"at least {MIN_DEPLOYED_SECRET_LENGTH} characters, {MIN_DEPLOYED_SECRET_DISTINCT_CHARACTERS} of them different"
+        in text
+    )
     assert f"need {MIN_SIGNING_KEY_LENGTH} characters" in text
     assert f"need at least {MIN_DEPLOYED_KEY_ID_LENGTH} characters" in text
 
@@ -471,12 +525,27 @@ def test_the_documented_minimums_are_those_of_the_rule(document: str) -> None:
 NON_ASCII_DATABASE_PASSWORDS = ["x\u0300", "\u1d5b", "\u2011\u2097\u2117", "caf\u00e9"]
 
 
-@pytest.mark.parametrize("name", [name for name in ("POSTGRES_PASSWORD", "POSTGRES_APP_PASSWORD") if name in Settings.model_fields])
-@pytest.mark.parametrize("value", [*NON_ASCII_DATABASE_PASSWORDS, "tab\there", " leading", "trailing "])
+@pytest.mark.parametrize(
+    "name",
+    [
+        name
+        for name in ("POSTGRES_PASSWORD", "POSTGRES_APP_PASSWORD")
+        if name in Settings.model_fields
+    ],
+)
+@pytest.mark.parametrize(
+    "value", [*NON_ASCII_DATABASE_PASSWORDS, "tab\there", " leading", "trailing "]
+)
 @pytest.mark.parametrize("environment", ["local", "production"])
-def test_database_passwords_are_printable_ascii_without_surrounding_spaces(name: str, value: str, environment: str) -> None:
-    value = value + secrets.token_hex(16) if not value.endswith(" ") else secrets.token_hex(16) + value
-    with pytest.raises(ValidationError, match=rf"{name} must (be printable ASCII|not begin or end with a space)"):
+def test_database_passwords_are_printable_ascii_without_surrounding_spaces(
+    name: str, value: str, environment: str
+) -> None:
+    value = (
+        value + secrets.token_hex(16) if not value.endswith(" ") else secrets.token_hex(16) + value
+    )
+    with pytest.raises(
+        ValidationError, match=rf"{name} must (be printable ASCII|not begin or end with a space)"
+    ):
         _production(environment, **{name: value})
 
 
@@ -491,17 +560,35 @@ def test_the_application_login_differs_from_the_owner() -> None:
 
 @pytest.mark.parametrize("environment", ["staging", "production"])
 @pytest.mark.parametrize("provider", ["log", "console", ""])
-def test_deployed_environments_refuse_the_log_email_provider(environment: str, provider: str) -> None:
+def test_deployed_environments_refuse_the_log_email_provider(
+    environment: str, provider: str
+) -> None:
     """The log provider delivers nothing and writes each e-mail's text, links included, to the logs."""
     with pytest.raises(ValidationError, match="EMAIL_PROVIDER must be one of"):
         _production(environment, EMAIL_PROVIDER=provider)
 
 
 def test_development_may_use_the_log_email_provider() -> None:
-    assert Settings(_env_file=None, ENVIRONMENT="local", EMAIL_PROVIDER="log").EMAIL_PROVIDER == "log"  # type: ignore[call-arg]
+    assert (
+        Settings(_env_file=None, ENVIRONMENT="local", EMAIL_PROVIDER="log").EMAIL_PROVIDER == "log"
+    )  # type: ignore[call-arg]
 
 
 def test_the_outbox_retention_is_a_bounded_setting() -> None:
     assert Settings.model_fields["OUTBOX_RETENTION_DAYS"].default == 7
     with pytest.raises(ValidationError, match="OUTBOX_RETENTION_DAYS"):
         _production(OUTBOX_RETENTION_DAYS=0)
+
+
+def test_the_deletion_grace_period_is_a_bounded_setting() -> None:
+    """Keelstone (issue #13): 30 days by default, 0 purges at once, never negative."""
+    assert Settings.model_fields["ACCOUNT_DELETION_GRACE_DAYS"].default == 30
+    assert _production(ACCOUNT_DELETION_GRACE_DAYS=0).ACCOUNT_DELETION_GRACE_DAYS == 0
+    with pytest.raises(ValidationError, match="ACCOUNT_DELETION_GRACE_DAYS"):
+        _production(ACCOUNT_DELETION_GRACE_DAYS=-1)
+
+
+def test_the_pseudonym_key_needs_its_length_in_every_environment() -> None:
+    short = secrets.token_hex(MIN_SIGNING_KEY_LENGTH // 2 - 1)
+    with pytest.raises(ValidationError, match="AUDIT_PSEUDONYM_KEY must be at least"):
+        _production("local", AUDIT_PSEUDONYM_KEY=short)

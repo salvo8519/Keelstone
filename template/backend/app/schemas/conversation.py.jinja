@@ -200,6 +200,11 @@ class ConversationRead(ConversationBase, TimestampSchema):
 {%- if enable_teams and use_jwt %}
     organization_id: UUID | None = None
 {%- endif %}
+{%- if enable_teams and use_postgresql and use_jwt %}
+    # Keelstone: the author's account was deleted; the conversation was kept for the members it
+    # was shared with. Shown as a deleted user.
+    author_deleted: bool = False
+{%- endif %}
     is_archived: bool = False
     is_demo: bool = False
 {%- if enable_teams and enable_rag and use_jwt %}

@@ -1,0 +1,9 @@
+Subject: Your [[app_name]] account will be deleted
+
+Hi [[name]],
+
+The deletion of your [[app_name]] account was requested. The account is deactivated: every session has ended and signing in is refused. Its data will be deleted on [[deletion_date]] (UTC).
+
+If you did not ask for this, contact the administrators of [[app_name]] before that date: they can cancel the deletion.
+
+— The [[app_name]] Team

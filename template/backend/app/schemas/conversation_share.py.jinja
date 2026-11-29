@@ -35,7 +35,7 @@ class ConversationShareRead(BaseSchema):
 
     id: UUID
     conversation_id: UUID
-    shared_by: UUID
+    shared_by: UUID | None = Field(default=None, description="User who shared it; null once their account is deleted")
     shared_with: UUID | None = None
     share_token: str | None = None
     permission: Literal["view", "edit"] = "view"

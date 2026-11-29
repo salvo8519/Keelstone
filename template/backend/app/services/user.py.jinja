@@ -22,6 +22,7 @@ from app.core.exceptions import (
     AuthenticationError,
     AuthorizationError,
     BadRequestError,
+    ConflictError,
     NotFoundError,
 )
 from app.core.security import (
@@ -30,6 +31,7 @@ from app.core.security import (
     create_magic_link_token,
     create_password_reset_token,
 {%- endif %}
+    ensure_can_sign_in,
     get_password_hash,
 {%- if enable_email %}
     password_epoch,
@@ -61,6 +63,10 @@ from app.services import account_emails, outbox
 {%- endif %}
 {%- if enable_teams %}
 from app.services.organization import OrganizationService
+{%- endif %}
+{%- if enable_teams and use_postgresql %}
+from app.services import account_deletion
+from app.services.account_deletion import DeletionSchedule
 {%- endif %}
 
 from app.schemas.conversation_share import AdminUserList, AdminUserRead
@@ -147,6 +153,17 @@ class UserService:
             )
         return user
 
+    async def impersonation_target(self, user_id: UUID) -> User:
+        """The user an administrator may act as. Keelstone: not an account scheduled for deletion,
+        whose sessions all ended and whose sign-in is refused."""
+        user = await self.get_by_id(user_id)
+        if getattr(user, "deletion_requested_at", None) is not None:
+            raise ConflictError(
+                message="This account is scheduled for deletion: it cannot be impersonated",
+                details={"reason": "deletion_scheduled"},
+            )
+        return user
+
     async def get_by_email(self, email: str) -> User | None:
         return await user_repo.get_by_email(self.db, email)
 
@@ -167,7 +184,7 @@ class UserService:
 {%- if enable_memory %}
         user_ids = await user_repo.list_non_admin_ids(self.db)
         deleted = await user_repo.delete_non_admins(self.db)
-        # As in delete(): the memory store has no foreign key to users, and a
+        # As in the account purge: the memory store has no foreign key to users, and a
         # failure to clear it rolls the request's transaction back too.
         for user_id in user_ids:
             await forget_user_memory(user_id)
@@ -401,8 +418,7 @@ class UserService:
         verified, upgraded = await run_in_threadpool(verify_and_update_password, password, stored)
         if not verified:
             raise AuthenticationError(message="Invalid email or password")
-        if not user.is_active:
-            raise AuthenticationError(message="User account is disabled")
+        ensure_can_sign_in(user)
         if upgraded:
             # An older hash (bcrypt) is replaced with Argon2id now that the password is known.
             user = await user_repo.update(
@@ -414,6 +430,19 @@ class UserService:
         user = await self.get_by_id(user_id)
 
         update_data = user_in.model_dump(exclude_unset=True)
+{%- if enable_teams and use_postgresql %}
+        # Keelstone: a scheduled deletion is lifted by its cancellation only, which is audited
+        # (account_deletion.cancel_deletion); reactivating the account here would leave it
+        # scheduled for the purge.
+        if update_data.get("is_active") and user.deletion_requested_at is not None:
+            raise ConflictError(
+                message="The deletion of this account is scheduled: cancel the deletion to reactivate it",
+                details={
+                    "reason": "deletion_scheduled",
+                    "cancel": f"{settings.API_V1_STR}/admin/users/{user_id}/deletion",
+                },
+            )
+{%- endif %}
         if "password" in update_data:
             update_data["hashed_password"] = await run_in_threadpool(
                 get_password_hash, update_data.pop("password")
@@ -512,19 +541,40 @@ class UserService:
     def get_avatar_path(self, user: User) -> str | None:
         return avatar_path(avatar_folder("user", user.id), user.avatar_url)
 
-    async def delete(self, user_id: UUID) -> User:
-        user = await user_repo.delete(self.db, user_id)
-        if not user:
-            raise NotFoundError(
-                message="User not found",
-                details={"user_id": user_id},
-            )
-{%- if enable_memory %}
-        # The memory store has no foreign key to users. If it cannot be cleared,
-        # this raises and the request's transaction rolls the user back too.
-        await forget_user_memory(user_id)
+{%- if enable_teams and use_postgresql %}
+
+    async def request_deletion(
+        self, user_id: UUID, *, actor_id: UUID, ip_address: str | None = None
+    ) -> DeletionSchedule:
+        """Keelstone: schedule the deletion of an account, for its user and for administrators
+        (one path, ``app/services/account_deletion.py``). Upstream deleted the row with the
+        application login, which row level security refused silently: nothing was deleted and
+        the route answered 204."""
+        return await account_deletion.request_deletion(
+            user_id, actor_id=actor_id, ip_address=ip_address, background=self.background
+        )
+
+    async def request_deletion_by_admin(
+        self,
+        admin: User,
+        user_id: UUID,
+        *,
+        current_password: str | None,
+        signed_in_at: int | None,
+        ip_address: str | None = None,
+    ) -> DeletionSchedule:
+        """Keelstone: a platform administrator schedules the deletion of another account after
+        proving their own identity again, with the rules of their own account's changes
+        (``confirm_identity``)."""
+        await self.confirm_identity(admin, current_password, signed_in_at)
+        return await self.request_deletion(user_id, actor_id=admin.id, ip_address=ip_address)
+
+    async def cancel_deletion(
+        self, user_id: UUID, *, actor_id: UUID, ip_address: str | None = None
+    ) -> User:
+        """Keelstone: cancel a scheduled deletion (platform administrators)."""
+        return await account_deletion.cancel_deletion(user_id, actor_id=actor_id, ip_address=ip_address)
 {%- endif %}
-        return user
 
 {%- if enable_email %}
 
@@ -567,7 +617,12 @@ class UserService:
                 message="Reset link is invalid or has expired"
             ) from exc
 
-        user = await self._redeeming(user_id)
+        user = await self._redeeming(
+            user_id,
+            refusal=AuthenticationError(
+                message="Reset link is invalid or has expired", details={"reason": LINK_INVALID}
+            ),
+        )
 
         # Single use: the token is bound to the password hash it was issued
         # against, so a link that has already been redeemed no longer matches.
@@ -629,11 +684,7 @@ class UserService:
             user_id = UUID(str(payload["sub"]))
         except (TypeError, ValueError) as exc:
             raise _refused_sign_in_link(LINK_INVALID) from exc
-        try:
-            user = await self._redeeming(user_id)
-        except NotFoundError:
-            # The account is gone: the link is of no use, and its id is not given back.
-            raise _refused_sign_in_link(LINK_INVALID) from None
+        user = await self._redeeming(user_id, refusal=_refused_sign_in_link(LINK_INVALID))
 
         # Keelstone: the link must also have been sent to the address the account has now.
         # The epoch moves when a sign-in link is redeemed (this one or a later one) and when the
@@ -683,7 +734,12 @@ class UserService:
             new_email = str(payload["email"])
         except (KeyError, TypeError, ValueError) as exc:
             raise AuthenticationError(message="Confirmation link is invalid or has expired") from exc
-        user = await self._redeeming(user_id)
+        user = await self._redeeming(
+            user_id,
+            refusal=AuthenticationError(
+                message="Confirmation link is invalid or has expired", details={"reason": LINK_INVALID}
+            ),
+        )
         # Single use and bound to the session version: the address it replaces must still be
         # in force, no other change confirmed since, and a sign-out from every device voids
         # outstanding links.
@@ -709,17 +765,21 @@ class UserService:
         self._send_soon(await account_emails.email_changed(self.db, changed, previous, new_email))
         return changed
 
-    async def _redeeming(self, user_id: UUID) -> User:
+    async def _redeeming(self, user_id: UUID, *, refusal: AuthenticationError) -> User:
         """Keelstone: the active user a link sent by e-mail is redeemed for, locked until commit.
 
         A link is single-use because redeeming it changes what it is bound to (the password
         hash, the magic-link epoch, the address). The row lock makes a second redemption of the
         same link, sent at the same moment, wait for the first and then find it void.
+
+        A link whose account is gone (deleted since) is of no use: ``refusal``, the link's own
+        refusal with the reason ``invalid``, is raised, and the account's id is not given back.
+        An account that may not sign in (deactivated, scheduled for deletion) is refused with
+        its reason (``ensure_can_sign_in``), which the page of the link shows.
         """
         user = await user_repo.get_by_id_for_update(self.db, user_id)
         if user is None:
-            raise NotFoundError(message="User not found", details={"user_id": user_id})
-        if not user.is_active:
-            raise AuthenticationError(message="Account is disabled")
+            raise refusal
+        ensure_can_sign_in(user)
         return user
 {%- endif %}

@@ -15,6 +15,7 @@ from app.worker.tasks.cleanup_tasks import cleanup_usage_events_task
 from app.worker.tasks.rag_tasks import check_scheduled_syncs
 {%- endif %}
 {%- if enable_teams and use_postgresql %}
+from app.worker.tasks.account_deletion_tasks import purge_deleted_accounts_task
 from app.worker.tasks.outbox_tasks import drain_outbox_task, prune_outbox_task
 from app.worker.tasks.storage_tasks import cleanup_storage_task
 {%- endif %}
@@ -33,6 +34,13 @@ async def scheduled_outbox_drain() -> dict:
 async def scheduled_outbox_prune() -> dict:
     """Scheduled task: delete the outbox events finished longer ago than the retention."""
     result = await prune_outbox_task.kiq()
+    return {"scheduled": True, "task_id": str(result.task_id)}
+
+
+@broker.task(schedule=[{"cron": "20 * * * *"}])
+async def scheduled_account_purge() -> dict:
+    """Scheduled task: purge the accounts whose deletion grace period has passed."""
+    result = await purge_deleted_accounts_task.kiq()
     return {"scheduled": True, "task_id": str(result.task_id)}
 
 

@@ -10,7 +10,22 @@ from app.api.deps import AdminDBSession, AdminUserSvc, CurrentAdmin
 from app.core.audit import record_audit
 {%- endif %}
 from app.core.security import create_access_token
-from app.schemas.user import AdminUserList, ImpersonateResponse, UserRead, UserUpdate
+from app.schemas.user import (
+    DELETION_CONFLICTS,
+    AccountDeletion,
+    AccountDeletionScheduled,
+    AdminUserList,
+    ImpersonateResponse,
+    UserRead,
+    UserUpdate,
+)
+{%- if enable_rate_limiting %}
+from app.services.rate_limit import RateLimitCategory, make_user_rate_limit_dep
+
+# Keelstone: proving the administrator's identity again counts against the budget per user of
+# every re-authentication (category ``reauth``, as on /users/me).
+ReauthLimit = make_user_rate_limit_dep(RateLimitCategory.REAUTH)
+{%- endif %}
 
 router = APIRouter()
 
@@ -70,33 +85,60 @@ async def update_user(
     return user
 
 
-@router.delete("/{user_id}", status_code=status.HTTP_204_NO_CONTENT, response_model=None)
+{%- if enable_teams and use_postgresql %}
+@router.delete(
+    "/{user_id}",
+    status_code=status.HTTP_202_ACCEPTED,
+    response_model=AccountDeletionScheduled,
+    responses={409: {"description": DELETION_CONFLICTS}},
+{%- if enable_rate_limiting %}
+    dependencies=[ReauthLimit],
+{%- endif %}
+)
 async def delete_user(
     user_id: UUID,
-{%- if enable_teams %}
     request: Request,
     admin: CurrentAdmin,
-    db: AdminDBSession,
-{%- else %}
-    _: CurrentAdmin,
-{%- endif %}
     service: AdminUserSvc,
-) -> None:
-{%- if enable_teams %}
-    target = await service.get_by_id(user_id)
-{%- else %}
-    await service.get_by_id(user_id)  # raises 404 if not found
-{%- endif %}
-    await service.delete(user_id)
-{%- if enable_teams %}
-    await record_audit(
-        db,
-        actor_user_id=admin.id,
-        action="admin.user.delete",
-        target_type="user",
-        target_id=str(user_id),
-        details={"email": target.email},
+    body: AccountDeletion | None = None,
+) -> Any:
+    """Schedule the deletion of a user: deactivated at once, purged after the grace period.
+
+    The administrator proves their identity again: the current password when their account has
+    one (400 when it is missing or wrong), otherwise a sign-in within the last 5 minutes (403,
+    ``recent_sign_in_required``). An administrator's account is refused (409) until the role is
+    removed.
+
+    \f
+    Keelstone: the same path as the user's own request (``app/services/account_deletion.py``),
+    which records the audit entry. Upstream deleted the row and answered 204 even when nothing
+    was deleted.
+    """
+    claims = getattr(request.state, "session_claims", None)
+    schedule = await service.request_deletion_by_admin(
+        admin,
+        user_id,
+        current_password=body.current_password if body else None,
+        signed_in_at=claims.signed_in_at if claims else None,
         ip_address=request.client.host if request.client else None,
+    )
+    return AccountDeletionScheduled(
+        user_id=schedule.user_id, requested_at=schedule.requested_at, purge_after=schedule.purge_after
+    )
+
+
+@router.delete("/{user_id}/deletion", response_model=UserRead)
+async def cancel_user_deletion(
+    user_id: UUID,
+    request: Request,
+    admin: CurrentAdmin,
+    service: AdminUserSvc,
+) -> Any:
+    """Cancel the scheduled deletion of a user: the account is active again (404 when no
+    deletion is scheduled, the purge done included; 409 ``purge_started`` once the purge of the
+    account has started)."""
+    return await service.cancel_deletion(
+        user_id, actor_id=admin.id, ip_address=request.client.host if request.client else None
     )
 {%- endif %}
 
@@ -111,8 +153,11 @@ async def impersonate_user(
 {%- endif %}
     service: AdminUserSvc,
 ) -> Any:
-    """Issue a short-lived (1h) access token to act as the target user."""
-    target = await service.get_by_id(user_id)
+    """Issue a short-lived (1h) access token to act as the target user.
+
+    An account scheduled for deletion is refused (409): nobody acts as it any more.
+    """
+    target = await service.impersonation_target(user_id)
     # Keelstone: the token names the administrator and their session version (``act``): what is
     # done with it is attributed to them in the logs and the audit log (app/core/audit.py), and
     # it stops working when they lose the role or sign out everywhere (get_current_user).

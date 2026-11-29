@@ -131,13 +131,19 @@ def event_kinds() -> Mapping[str, EventKind]:
 
     Imported when called: the handler modules write their events through this module.
     """
+    kinds: dict[str, EventKind] = {}
 {%- if enable_email %}
     from app.services.account_emails import EVENT_KINDS as ACCOUNT_EMAILS
 
-    return {**ACCOUNT_EMAILS}
-{%- else %}
-    return {}
+    kinds |= ACCOUNT_EMAILS
 {%- endif %}
+{%- if enable_rag %}
+    # Keelstone: the vectors of deleted knowledge bases and documents (issue #13).
+    from app.services.vector_cleanup import EVENT_KINDS as VECTOR_CLEANUP
+
+    kinds |= VECTOR_CLEANUP
+{%- endif %}
+    return kinds
 
 
 async def enqueue(

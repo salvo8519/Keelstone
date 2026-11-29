@@ -18,6 +18,10 @@ import { LoadingButton } from "@/components/ui/loading-button"
 import useAuth from "@/hooks/useAuth"
 import useCustomToast from "@/hooks/useCustomToast"
 import { t } from "@/i18n"
+import {
+  deletionRefusal,
+  deletionScheduledMessage,
+} from "@/lib/accountDeletion"
 import { handleError } from "@/utils"
 import { IdentityProof } from "./IdentityProof"
 
@@ -37,11 +41,16 @@ const DeleteConfirmation = () => {
       UsersService.deleteCurrentUser({
         body: { current_password: hasPassword ? data.current_password : null },
       }),
-    onSuccess: () => {
-      showSuccessToast(t("Your account has been successfully deleted"))
+    // Keelstone: the deletion is scheduled (202); every session of the account has ended.
+    onSuccess: ({ data }) => {
+      showSuccessToast(deletionScheduledMessage(data))
       logout()
     },
-    onError: handleError.bind(showErrorToast),
+    onError: (err: Error) => {
+      const refusal = deletionRefusal(err)
+      if (refusal) showErrorToast(refusal)
+      else handleError.call(showErrorToast, err)
+    },
     onSettled: () => {
       // The password is asked again for every attempt, never kept in the form.
       form.resetField("current_password")
@@ -67,7 +76,7 @@ const DeleteConfirmation = () => {
               <DialogTitle>{t("Confirmation Required")}</DialogTitle>
               <DialogDescription>
                 {t(
-                  "All your account data will be permanently deleted. This action cannot be undone.",
+                  "Your account is deactivated at once and signed out everywhere. Its data is deleted after the grace period; until then an administrator can cancel the deletion.",
                 )}
               </DialogDescription>
             </DialogHeader>

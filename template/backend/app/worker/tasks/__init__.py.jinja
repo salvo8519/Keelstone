@@ -51,6 +51,7 @@ from app.worker.tasks.rag_tasks import (
 {%- endif %}
 {%- endif %}
 {%- if enable_teams and use_postgresql and not use_prefect %}
+from app.worker.tasks.account_deletion_tasks import purge_deleted_accounts_task
 from app.worker.tasks.outbox_tasks import drain_outbox_task, prune_outbox_task
 from app.worker.tasks.storage_tasks import cleanup_storage_task, migrate_object_task
 {%- endif %}
@@ -61,6 +62,7 @@ __all__ = [
     "drain_outbox_task",
     "migrate_object_task",
     "prune_outbox_task",
+    "purge_deleted_accounts_task",
 {%- endif %}
 {%- if enable_rag %}
 {%- if use_prefect %}

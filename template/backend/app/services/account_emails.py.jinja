@@ -54,6 +54,10 @@ def kind(key: EmailKey) -> str:
     return f"{KIND_PREFIX}{key.value}"
 
 
+# The notice of a scheduled deletion: the purge keeps it while it is pending.
+DELETION_NOTICE_KIND = kind(EmailKey.ACCOUNT_DELETION_SCHEDULED)
+
+
 class DeliveryRefused(Exception):  # noqa: N818 - the provider's answer
     """The provider did not accept the message: the event is retried."""
 
@@ -132,6 +136,20 @@ async def email_changed(db: AsyncSession, changed: User, previous: str, new_emai
         kind(EmailKey.EMAIL_CHANGED),
         {**_recipient(changed, to=previous), "new_email": new_email},
         idempotency_key=f"email_changed:{changed.id}:{changed.magic_link_epoch}",
+    )
+
+
+async def account_deletion_scheduled(db: AsyncSession, user: User, purge_at: datetime) -> UUID | None:
+    """The notice that the account is deactivated and will be deleted at ``purge_at``.
+
+    One notice per request: the key names the time of the request. It is sent even when the
+    account is purged first (a grace period of 0): its handler reads only the payload.
+    """
+    return await enqueue(
+        db,
+        DELETION_NOTICE_KIND,
+        {**_recipient(user), "deletion_date": purge_at.date().isoformat()},
+        idempotency_key=f"account_deletion_scheduled:{user.id}:{purge_at.isoformat()}",
     )
 
 
@@ -274,6 +292,17 @@ async def _prepare_email_changed(db: AsyncSession, delivery: Delivery) -> Send:
     return send
 
 
+async def _prepare_account_deletion_scheduled(db: AsyncSession, delivery: Delivery) -> Send:
+    async def send() -> None:
+        _accepted(
+            await get_email_service().send_account_deletion_scheduled(
+                **_common(delivery), deletion_date=delivery.payload["deletion_date"]
+            )
+        )
+
+    return send
+
+
 EVENT_KINDS: dict[str, EventKind] = {
     kind(EmailKey.WELCOME): EventKind(_prepare_welcome),
     kind(EmailKey.ACCOUNT_EXISTS): EventKind(_prepare_account_exists),
@@ -283,5 +312,7 @@ EVENT_KINDS: dict[str, EventKind] = {
     # The only signal the owner of an account gets that a session moved it: retried for days.
     kind(EmailKey.EMAIL_CHANGE_REQUESTED): EventKind(_prepare_email_change_requested, NOTICE_MAX_ATTEMPTS),
     kind(EmailKey.EMAIL_CHANGED): EventKind(_prepare_email_changed, NOTICE_MAX_ATTEMPTS),
+    # The owner learns that the account was deactivated, and how long a cancellation is possible.
+    DELETION_NOTICE_KIND: EventKind(_prepare_account_deletion_scheduled, NOTICE_MAX_ATTEMPTS),
 }
 {%- endif %}

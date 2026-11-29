@@ -160,6 +160,11 @@ class ApiKeyService:
         if not key.usable_at(now):
             await self._audit(key, "denied", None, reason="revoked or expired")
             raise AuthenticationError(message="API key revoked or expired")
+        # Keelstone: the keys an account created stop with its scheduled deletion; a cancellation
+        # brings them back, the purge deletes them (app/services/account_deletion.py).
+        if await api_key_repo.creator_deletion_scheduled(self.db, key):
+            await self._audit(key, "denied", None, reason="creator deletion scheduled")
+            raise AuthenticationError(message="API key suspended: its creator's account is scheduled for deletion")
         if key.last_used_at is None or now - key.last_used_at >= api_keys.LAST_USED_RESOLUTION:
             key = await api_key_repo.update(self.db, key, last_used_at=now)
         return key

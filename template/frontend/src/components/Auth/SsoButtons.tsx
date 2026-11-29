@@ -38,6 +38,9 @@ const SSO_ERRORS: Record<string, string> = {
   failed: N_("Sign-in failed. Please try again."),
   unknown_provider: N_("This sign-in provider is not available."),
   account_disabled: N_("This account is disabled."),
+  deletion_scheduled: N_(
+    "This account is scheduled for deletion. An administrator can cancel the deletion.",
+  ),
   no_email: N_("The provider did not share your e-mail address."),
   email_unverified: N_("The provider has not verified your e-mail address."),
   domain_not_allowed: N_("Sign-in is not allowed for your e-mail domain."),

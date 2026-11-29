@@ -150,5 +150,6 @@ text, to the logs; staging and production refuse that provider at start.
 
 `app/services/account_emails.py` is the example to follow.
 
-The deletion of an account (issue #13) will write its event in the same system transaction as
-the deletion, and decide there what happens to the pending events of the deleted account.
+The deletion of an account writes its notice in the transaction of the request. The purge
+deletes the events of the account, finished and abandoned ones included, except the pending
+notice of the deletion, which is still sent ([Data lifecycle](data-lifecycle.md)).

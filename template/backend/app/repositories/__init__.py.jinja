@@ -53,6 +53,7 @@ from app.repositories import organization as organization_repo
 {%- endif %}
 {%- if enable_teams and use_postgresql %}
 
+from app.repositories import account_deletion as account_deletion_repo
 from app.repositories import api_key as api_key_repo
 from app.repositories import outbox_event as outbox_event_repo
 from app.repositories import stored_object as stored_object_repo
@@ -108,6 +109,7 @@ __all__ = [
     "invitation_repo",
 {%- endif %}
 {%- if enable_teams and use_postgresql %}
+    "account_deletion_repo",
     "api_key_repo",
     "outbox_event_repo",
     "stored_object_repo",

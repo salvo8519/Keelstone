@@ -8,6 +8,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.exceptions import AuthorizationError, BadRequestError, NotFoundError
 from app.db.models.organization import OrgRole, OrganizationMember
 from app.repositories import member_repo, user_repo
+{%- if enable_teams and use_postgresql and use_jwt %}
+from app.repositories import conversation_repo
+{%- endif %}
 from app.schemas.organization import OrganizationMemberList, OrganizationMemberRead, OrganizationMemberUpdate
 
 logger = logging.getLogger(__name__)
@@ -104,6 +107,10 @@ class MemberService:
             raise AuthorizationError(message="Admin cannot remove another Admin")
 
         await member_repo.delete(self.db, target)
+{%- if enable_teams and use_postgresql and use_jwt %}
+        # Keelstone: a conversation kept after its author's deletion goes with its last reader.
+        await conversation_repo.drop_unread_kept_conversations(self.db)
+{%- endif %}
 
     async def leave(self, organization_id: UUID, requester_id: UUID) -> None:
         """Current user leaves the org.
@@ -120,6 +127,10 @@ class MemberService:
                 raise BadRequestError(message="Transfer ownership before leaving the organization")
 
         await member_repo.delete(self.db, membership)
+{%- if enable_teams and use_postgresql and use_jwt %}
+        # Keelstone: a conversation kept after its author's deletion goes with its last reader.
+        await conversation_repo.drop_unread_kept_conversations(self.db)
+{%- endif %}
 
     async def transfer_ownership(
         self,

@@ -1,0 +1,365 @@
+{%- if enable_teams and use_postgresql %}
+"""Account deletion repository (Keelstone). System sessions only: the queries span the tables of
+every tenant the account touched (``app/services/account_deletion.py``)."""
+
+from collections.abc import Sequence
+from datetime import datetime, timedelta
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import and_, delete, exists, func, not_, or_, select, text, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db.models.api_key import ApiKey
+from app.db.models.audit_log import AppAdminAuditLog
+from app.db.models.conversation import Conversation
+from app.db.models.conversation_share import ConversationShare
+{%- if enable_rag %}
+from app.db.models.knowledge_base import KBScope, KnowledgeBase
+from app.db.models.rag_document import RAGDocument
+from app.db.models.stored_object import StoredObject
+{%- endif %}
+from app.db.models.organization import Invitation, InvitationStatus, Organization, OrganizationMember, OrgRole
+from app.db.models.outbox_event import OutboxEvent
+from app.db.models.user import User
+
+# --- The request -----------------------------------------------------------------------------
+
+
+async def lock_user(db: AsyncSession, user_id: UUID) -> User | None:
+    """The user, locked until the end of the transaction (requests, cancellations and the purge
+    of one account wait for each other)."""
+    result = await db.execute(
+        select(User).where(User.id == user_id).with_for_update().execution_options(populate_existing=True)
+    )
+    return result.scalar_one_or_none()
+
+
+async def organizations_blocking_deletion(db: AsyncSession, user_id: UUID) -> list[Organization]:
+    """The organizations whose only owner is the user while they have other members."""
+    other_owner = (
+        select(OrganizationMember.id)
+        .where(
+            OrganizationMember.organization_id == Organization.id,
+            OrganizationMember.user_id != user_id,
+            OrganizationMember.role == OrgRole.OWNER.value,
+        )
+        .exists()
+    )
+    other_member = (
+        select(OrganizationMember.id)
+        .where(OrganizationMember.organization_id == Organization.id, OrganizationMember.user_id != user_id)
+        .exists()
+    )
+    owned = select(OrganizationMember.organization_id).where(
+        OrganizationMember.user_id == user_id, OrganizationMember.role == OrgRole.OWNER.value
+    )
+    result = await db.execute(
+        select(Organization)
+        .where(Organization.id.in_(owned), other_member, not_(other_owner))
+        .order_by(Organization.name, Organization.id)
+    )
+    return list(result.scalars())
+
+
+async def schedule(db: AsyncSession, user_id: UUID) -> datetime:
+    """Deactivate the account, end its sessions and record the request; the time of the request
+    (the database's clock, the one the purge compares with)."""
+    result = await db.execute(
+        update(User)
+        .where(User.id == user_id)
+        .values(is_active=False, token_epoch=User.token_epoch + 1, deletion_requested_at=func.now())
+        .returning(User.deletion_requested_at)
+    )
+    return result.scalar_one()
+
+
+async def mark_purge_started(db: AsyncSession, user_id: UUID) -> None:
+    """Record that the purge of the account started (kept when it already had)."""
+    await db.execute(
+        update(User)
+        .where(User.id == user_id)
+        .values(purge_started_at=func.coalesce(User.purge_started_at, func.now()))
+    )
+
+
+async def unschedule(db: AsyncSession, user_id: UUID) -> None:
+    """Cancel the request: the account is active again."""
+    await db.execute(
+        update(User).where(User.id == user_id).values(is_active=True, deletion_requested_at=None)
+    )
+
+
+# --- The purge -------------------------------------------------------------------------------
+
+
+async def claim_due(
+    db: AsyncSession,
+    *,
+    grace: timedelta,
+    ids: Sequence[UUID] | None = None,
+    exclude: Sequence[UUID] = (),
+) -> User | None:
+    """The next account whose grace period has passed, locked; one being purged elsewhere is
+    passed over (``SKIP LOCKED``)."""
+    query = select(User).where(
+        User.deletion_requested_at.is_not(None),
+        User.deletion_requested_at <= func.now() - grace,
+        # Never an active account, whatever reactivated it (only a cancellation should).
+        User.is_active.is_(False),
+    )
+    if ids is not None:
+        query = query.where(User.id.in_(ids))
+    if exclude:
+        query = query.where(User.id.not_in(exclude))
+    query = (
+        query.order_by(User.deletion_requested_at, User.id)
+        .limit(1)
+        .with_for_update(skip_locked=True)
+        .execution_options(populate_existing=True)
+    )
+    return (await db.execute(query)).scalar_one_or_none()
+
+
+async def lock_organizations_of(db: AsyncSession, user_id: UUID) -> None:
+    """Lock the organizations the user belongs to, in a fixed order, until the end of the
+    transaction. Two purges of members of one organization then decide one after the other: who
+    else owns it, and whether anyone else is left in it."""
+    await db.execute(
+        select(Organization.id)
+        .where(
+            Organization.id.in_(
+                select(OrganizationMember.organization_id).where(OrganizationMember.user_id == user_id)
+            )
+        )
+        .order_by(Organization.id)
+        .with_for_update()
+    )
+
+
+async def promote_successor(db: AsyncSession, organization_id: UUID, user_id: UUID) -> UUID:
+    """Make a member an owner in place of ``user_id``: an active member not scheduled for deletion
+    first, then the oldest admin, then the oldest member; the new owner."""
+    available = and_(User.is_active.is_(True), User.deletion_requested_at.is_(None))
+    successor = (
+        await db.execute(
+            select(OrganizationMember)
+            .join(User, User.id == OrganizationMember.user_id)
+            .where(OrganizationMember.organization_id == organization_id, OrganizationMember.user_id != user_id)
+            .order_by(
+                available.desc(),
+                (OrganizationMember.role == OrgRole.ADMIN.value).desc(),
+                OrganizationMember.joined_at,
+                OrganizationMember.user_id,
+            )
+            .limit(1)
+            .with_for_update(of=OrganizationMember)
+        )
+    ).scalar_one()
+    successor.role = OrgRole.OWNER.value
+    await db.flush()
+    return successor.user_id
+
+
+async def sole_member_organizations(db: AsyncSession, user_id: UUID) -> list[Organization]:
+    """The organizations of which the user is the only member (the personal one included)."""
+    mine = select(OrganizationMember.organization_id).where(OrganizationMember.user_id == user_id)
+    others = (
+        select(OrganizationMember.id)
+        .where(OrganizationMember.organization_id == Organization.id, OrganizationMember.user_id != user_id)
+        .exists()
+    )
+    result = await db.execute(select(Organization).where(Organization.id.in_(mine), not_(others)))
+    return list(result.scalars())
+
+
+def _shared_with_others(user_id: UUID) -> Any:
+    return exists().where(
+        ConversationShare.conversation_id == Conversation.id,
+        ConversationShare.shared_with.is_not(None),
+        ConversationShare.shared_with != user_id,
+    )
+
+
+async def delete_conversations(db: AsyncSession, user_id: UUID, organization_ids: Sequence[UUID]) -> int:
+    """Delete the user's private conversations, and every conversation of the organizations that
+    are deleted: the user's, those of their API keys and those kept after an earlier member's
+    deletion. Those of former members of these organizations stay theirs (their organization
+    becomes NULL)."""
+    kept = and_(Conversation.organization_id.is_not(None), Conversation.organization_id.not_in(organization_ids))
+    result = await db.execute(
+        delete(Conversation).where(
+            or_(
+                and_(Conversation.user_id == user_id, not_(and_(kept, _shared_with_others(user_id)))),
+                and_(Conversation.organization_id.in_(organization_ids), Conversation.user_id.is_(None)),
+            )
+        )
+    )
+    return result.rowcount or 0
+
+
+async def keep_shared_conversations(db: AsyncSession, user_id: UUID) -> int:
+    """The user's remaining conversations (shared with other members) lose their author; the
+    links the user made to them go, the shares to members stay."""
+    await db.execute(
+        delete(ConversationShare).where(
+            ConversationShare.shared_by == user_id, ConversationShare.shared_with.is_(None)
+        )
+    )
+    result = await db.execute(
+        update(Conversation).where(Conversation.user_id == user_id).values(user_id=None, author_deleted=True)
+    )
+    return result.rowcount or 0
+
+{%- if enable_rag %}
+
+
+async def knowledge_bases_to_delete(
+    db: AsyncSession, user_id: UUID, organization_ids: Sequence[UUID]
+) -> list[KnowledgeBase]:
+    """The user's personal knowledge bases and those of the organizations that are deleted."""
+    result = await db.execute(
+        select(KnowledgeBase).where(
+            or_(
+                and_(KnowledgeBase.scope == KBScope.PERSONAL.value, KnowledgeBase.owner_user_id == user_id),
+                and_(
+                    KnowledgeBase.scope == KBScope.ORG.value,
+                    KnowledgeBase.organization_id.in_(organization_ids),
+                ),
+            )
+        )
+    )
+    return list(result.scalars())
+
+
+def _documents_to_delete(knowledge_base_ids: Sequence[UUID], organization_ids: Sequence[UUID]) -> Any:
+    return or_(
+        RAGDocument.knowledge_base_id.in_(knowledge_base_ids),
+        and_(RAGDocument.knowledge_base_id.is_(None), RAGDocument.organization_id.in_(organization_ids)),
+    )
+
+
+async def loose_document_vectors(db: AsyncSession, organization_ids: Sequence[UUID]) -> list[tuple[str, str]]:
+    """(collection, vector document id) of the documents of deleted organizations that belong to
+    no knowledge base (their collection is not dropped with one)."""
+    result = await db.execute(
+        select(RAGDocument.collection_name, RAGDocument.vector_document_id).where(
+            RAGDocument.knowledge_base_id.is_(None),
+            RAGDocument.organization_id.in_(organization_ids),
+            RAGDocument.vector_document_id.is_not(None),
+        )
+    )
+    return [(collection, document) for collection, document in result.all()]
+
+
+async def delete_knowledge_content(
+    db: AsyncSession, knowledge_base_ids: Sequence[UUID], organization_ids: Sequence[UUID]
+) -> None:
+    """Delete the documents (with their stored objects) and the knowledge bases. The bytes of the
+    stored objects are removed by the storage cleanup."""
+    result = await db.execute(
+        delete(RAGDocument)
+        .where(_documents_to_delete(knowledge_base_ids, organization_ids))
+        .returning(RAGDocument.stored_object_id)
+    )
+    objects = [object_id for object_id in result.scalars() if object_id is not None]
+    if objects:
+        await db.execute(delete(StoredObject).where(StoredObject.id.in_(objects)))
+    if knowledge_base_ids:
+        await db.execute(delete(KnowledgeBase).where(KnowledgeBase.id.in_(knowledge_base_ids)))
+{%- endif %}
+
+
+async def delete_organizations(db: AsyncSession, organization_ids: Sequence[UUID]) -> None:
+    """Delete organizations; members, invitations, API keys, stored objects and integrations go
+    with them (ON DELETE CASCADE)."""
+    if organization_ids:
+        await db.execute(delete(Organization).where(Organization.id.in_(organization_ids)))
+
+
+async def delete_api_keys_created_by(db: AsyncSession, user_id: UUID) -> None:
+    await db.execute(delete(ApiKey).where(ApiKey.created_by_user_id == user_id))
+
+
+async def delete_pending_invitations_sent_by(db: AsyncSession, user_id: UUID) -> None:
+    await db.execute(
+        delete(Invitation).where(
+            Invitation.invited_by_user_id == user_id, Invitation.status == InvitationStatus.PENDING.value
+        )
+    )
+
+
+async def delete_pending_invitations_received(db: AsyncSession, email: str) -> None:
+    """The invitations to the user's address that nobody accepted yet."""
+    await db.execute(
+        delete(Invitation).where(
+            func.lower(Invitation.email) == email.lower(),
+            Invitation.status == InvitationStatus.PENDING.value,
+        )
+    )
+
+
+async def pseudonymise_invitations_received(
+    db: AsyncSession, user_id: UUID, email: str, pseudonym: str
+) -> None:
+    """The address of the other invitations the user received (sent to the address, or accepted
+    by the account under an address it had before) becomes their pseudonym."""
+    await db.execute(
+        update(Invitation)
+        .where(or_(func.lower(Invitation.email) == email.lower(), Invitation.accepted_by_user_id == user_id))
+        .values(email=pseudonym)
+    )
+
+
+def _details_naming(*values: str) -> Any:
+    """The details of an audit entry hold, at any depth, a string value equal to one of
+    ``values``, without case. Whole values only: another person's address that contains one of
+    them (``lad@example.com``, ``bad@example.com.evil.org``) does not match."""
+    return text(
+        "EXISTS (SELECT 1 FROM jsonb_path_query(app_admin_audit_logs.details, 'lax $.**') AS v(value)"
+        " WHERE jsonb_typeof(v.value) = 'string' AND lower(v.value #>> '{}') = ANY(:names))"
+    ).bindparams(names=[value.lower() for value in values])
+
+
+async def audit_entries_naming(
+    db: AsyncSession, user_id: UUID, email: str, *, after: UUID | None = None, limit: int | None = None
+) -> list[AppAdminAuditLog]:
+    """The audit entries that name the user: as actor, as target, or in their details; in the
+    order of their ids, from ``after`` on and at most ``limit`` of them (a page)."""
+    query = select(AppAdminAuditLog).where(
+        or_(
+            AppAdminAuditLog.actor_user_id == user_id,
+            AppAdminAuditLog.target_id == str(user_id),
+            _details_naming(str(user_id), email),
+        )
+    )
+    if after is not None:
+        query = query.where(AppAdminAuditLog.id > after)
+    result = await db.execute(query.order_by(AppAdminAuditLog.id).limit(limit))
+    return list(result.scalars())
+
+
+async def rewrite_audit_entry(db: AsyncSession, entry_id: UUID, values: dict[str, Any]) -> None:
+    await db.execute(update(AppAdminAuditLog).where(AppAdminAuditLog.id == entry_id).values(**values))
+
+
+async def delete_outbox_events(db: AsyncSession, user_id: UUID, email: str, *, keep_pending_kind: str) -> int:
+    """Delete the events of the user (by id or address), finished or not, except the pending
+    events of ``keep_pending_kind``."""
+    payload = OutboxEvent.payload
+    pending = and_(OutboxEvent.sent_at.is_(None), OutboxEvent.next_attempt_at.is_not(None))
+    result = await db.execute(
+        delete(OutboxEvent).where(
+            or_(payload["user_id"].astext == str(user_id), func.lower(payload["to"].astext) == email.lower()),
+            not_(and_(OutboxEvent.kind == keep_pending_kind, pending)),
+        )
+    )
+    return result.rowcount or 0
+
+
+async def delete_user(db: AsyncSession, user_id: UUID) -> bool:
+    """Delete the user row; what is left of theirs goes with it (ON DELETE CASCADE): memberships,
+    chat files and personal stored objects, ratings, slash commands, shares to them."""
+    result = await db.execute(delete(User).where(User.id == user_id))
+    return bool(result.rowcount)
+{%- endif %}

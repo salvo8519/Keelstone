@@ -166,21 +166,11 @@ class ConversationService:
                 details={"conversation_id": str(conversation_id)},
             )
 {%- if use_jwt %}
-        if (
-            user_id is not None
-            and hasattr(conversation, "user_id")
-            and conversation.user_id is not None
-            and str(conversation.user_id) != str(user_id)
-        ):
-            # Not the owner — check if user has a share granting access
-            share = await conversation_share_repo.get_share(
-                self.db, conversation_id, user_id
+        if await self._access(conversation, user_id) is None:
+            raise NotFoundError(
+                message="Conversation not found",
+                details={"conversation_id": str(conversation_id)},
             )
-            if not share:
-                raise NotFoundError(
-                    message="Conversation not found",
-                    details={"conversation_id": str(conversation_id)},
-                )
         if include_messages and user_id is not None and conversation.messages:
             message_ids = [m.id for m in conversation.messages]
             user_ratings = await message_rating_repo.get_user_ratings_for_messages(
@@ -194,6 +184,38 @@ class ConversationService:
                 msg.rating_count = rating_counts.get(msg.id)  # ty: ignore[unresolved-attribute]
 {%- endif %}
         return conversation
+
+{%- if use_jwt %}
+
+    async def _access(self, conversation: Conversation, user_id: UUID | None) -> str | None:
+        """Keelstone: how ``user_id`` may use ``conversation``: "owner", "edit", "view" or None.
+
+        The one rule of the service, as the database has it (``conversation_access`` in
+        app/db/tenancy.py): no caller (system work) and the author are owners; a conversation
+        without an author is the caller's unless its author's account was deleted
+        (``author_deleted``), which nobody owns; anyone else holds what their share grants.
+        """
+        if user_id is None or (conversation.user_id is not None and str(conversation.user_id) == str(user_id)):
+            return "owner"
+        if conversation.user_id is None and not getattr(conversation, "author_deleted", False):
+            return "owner"
+        share = await conversation_share_repo.get_share(self.db, conversation.id, user_id)
+        return share.permission if share else None
+
+    async def _require(self, conversation: Conversation, user_id: UUID | None, *, delete: bool = False) -> None:
+        """Refuse a change the caller may not make: a delete needs the owner, a write an edit share."""
+        access = await self._access(conversation, user_id)
+        if delete and access != "owner":
+            raise AuthorizationError(
+                message="Only the owner can delete this conversation",
+                details={"conversation_id": str(conversation.id)},
+            )
+        if access not in ("owner", "edit"):
+            raise AuthorizationError(
+                message="You do not have edit permission for this conversation",
+                details={"conversation_id": str(conversation.id)},
+            )
+{%- endif %}
 
 {%- if enable_teams %}
 
@@ -365,6 +387,9 @@ class ConversationService:
             user_id=user_id,
 {%- endif %}
         )
+{%- if use_jwt %}
+        await self._require(conversation, user_id)
+{%- endif %}
         update_data = data.model_dump(exclude_unset=True)
         if "active_knowledge_base_ids" in update_data and update_data["active_knowledge_base_ids"] is not None:
             update_data["active_knowledge_base_ids"] = [str(kb_id) for kb_id in update_data["active_knowledge_base_ids"]]
@@ -380,6 +405,7 @@ class ConversationService:
         user_id: UUID | None = None,
     ) -> Conversation:
         conversation = await self.get_conversation(conversation_id, user_id=user_id)
+        await self._require(conversation, user_id)
         return await conversation_repo.update_conversation(
             self.db,
             db_conversation=conversation,
@@ -400,6 +426,9 @@ class ConversationService:
             user_id=user_id,
 {%- endif %}
         )
+{%- if use_jwt %}
+        await self._require(conversation, user_id)
+{%- endif %}
         return await conversation_repo.archive_conversation(
             self.db, db_conversation=conversation
         )
@@ -420,15 +449,7 @@ class ConversationService:
 {%- if use_jwt %}
         # Keelstone: a share lets its holder read or write, not delete. Row level security
         # refused the delete and the request still answered 204.
-        if (
-            user_id is not None
-            and conversation.user_id is not None
-            and str(conversation.user_id) != str(user_id)
-        ):
-            raise AuthorizationError(
-                message="Only the owner can delete this conversation",
-                details={"conversation_id": str(conversation_id)},
-            )
+        await self._require(conversation, user_id, delete=True)
 {%- endif %}
         await conversation_repo.delete_conversation(self.db, db_conversation=conversation)
         return True
@@ -542,20 +563,7 @@ class ConversationService:
 {%- endif %}
         )
 {%- if use_jwt %}
-        if (
-            user_id is not None
-            and hasattr(conversation, "user_id")
-            and conversation.user_id is not None
-            and str(conversation.user_id) != str(user_id)
-        ):
-            share = await conversation_share_repo.get_share(
-                self.db, conversation_id, user_id
-            )
-            if not share or share.permission != "edit":
-                raise AuthorizationError(
-                    message="You do not have edit permission for this conversation",
-                    details={"conversation_id": str(conversation_id)},
-                )
+        await self._require(conversation, user_id)
 {%- endif %}
         return await conversation_repo.create_message(
             self.db,
