@@ -63,6 +63,9 @@ data:
   # Qdrant settings
   QDRANT_HOST: "qdrant-service"
   QDRANT_PORT: "6333"
+  # "true" for a Qdrant served over TLS, such as Qdrant Cloud. Plain HTTP is accepted in production
+  # only for a service name of one label, localhost or a private address (the key is sent in clear).
+  QDRANT_HTTPS: "false"
 {%- endif %}
 
 {%- if enable_cors %}

@@ -2,7 +2,9 @@
 {% if use_database or enable_redis -%}
 # ruff: noqa: I001 - Imports structured for Jinja2 template conditionals
 {% endif %}
+import ipaddress
 import re
+import socket
 from collections import Counter
 from itertools import pairwise
 from pathlib import Path
@@ -59,6 +61,9 @@ DEPLOYED_ENVIRONMENTS = frozenset({"staging", "production"})
 SECRETS_WHEN_DEPLOYED = (
     "SECRET_KEY",
     "API_KEY",
+    # Qdrant, where it is the vector store: without a key, any container that reaches it reads
+    # and writes the vectors of every tenant (the production stack starts it with this key).
+    "QDRANT_API_KEY",
     "POSTGRES_PASSWORD",
     "POSTGRES_APP_PASSWORD",
     "CHANNEL_ENCRYPTION_KEY",
@@ -88,7 +93,6 @@ OPTIONAL_SECRETS_WHEN_DEPLOYED = (
     "S3_RAG_ACCESS_KEY",
     "S3_RAG_SECRET_KEY",
     "IDP_SHARED_SECRET",
-    "QDRANT_API_KEY",
     "SLACK_SIGNING_SECRET",
     "STRIPE_SECRET_KEY",
     "STRIPE_WEBHOOK_SECRET",
@@ -350,6 +354,32 @@ WEAK_SECRET_RULE = (
     "access key id), no stand-in, and not made mostly of well-known words, published development "
     "values, the project name, runs of neighbouring characters, repetitions or doubled characters"
 )
+
+
+# Keelstone: where a secret may travel over plain HTTP in a deployed environment. Only inside the
+# network of the stack: a service name of one label (Compose, a Kubernetes service in the same
+# namespace), localhost and loopback, private addresses (RFC 1918), link-local addresses and
+# unique local IPv6 addresses. Anything else may be outside it, such as Qdrant Cloud.
+_SERVICE_NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.IGNORECASE)
+_PRIVATE_NETWORKS = tuple(
+    ipaddress.ip_network(network)
+    for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10")
+)
+
+
+def is_internal_host(host: str) -> bool:
+    """True for a host reached inside the stack's own network (see above)."""
+    host = host.strip().removeprefix("[").removesuffix("]")
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        # The resolver also reads an IPv4 address written as one number or in hexadecimal or
+        # octal parts (inet_aton): judge such a host as the address it stands for, not as a name.
+        try:
+            address = ipaddress.IPv4Address(socket.inet_aton(host))
+        except OSError:
+            return bool(_SERVICE_NAME.fullmatch(host))
+    return address.is_loopback or any(address in network for network in _PRIVATE_NETWORKS)
 
 
 def find_env_file() -> Path | None:
@@ -898,7 +928,27 @@ class Settings(BaseSettings):
 {%- if use_qdrant %}
     QDRANT_HOST: str = "localhost"
     QDRANT_PORT: int = 6333
+    # Keelstone: required in staging and production (SECRETS_WHEN_DEPLOYED); empty in development.
     QDRANT_API_KEY: str = ""
+    # Keelstone: TLS to Qdrant (Qdrant Cloud, a server with TLS). The Compose stacks speak plain
+    # HTTP on their internal network.
+    QDRANT_HTTPS: bool = False
+
+    @model_validator(mode="after")
+    def refuse_qdrant_key_in_clear_text(self) -> "Settings":
+        """Keelstone: a deployed key crosses only the stack's own network without TLS.
+
+        qdrant-client sends the key over plain HTTP with a warning only.
+        """
+        internal = is_internal_host(self.QDRANT_HOST)
+        if self.ENVIRONMENT in DEPLOYED_ENVIRONMENTS and not self.QDRANT_HTTPS and not internal:
+            raise ValueError(
+                f"QDRANT_HTTPS=true is required in {self.ENVIRONMENT} for QDRANT_HOST {self.QDRANT_HOST!r}: "
+                "the API key would cross the network in clear text. Plain HTTP is accepted only for a "
+                "service name of one label, localhost or loopback, or a private address. On Kubernetes, "
+                "use the short name of a Service in the same namespace or its cluster IP, or enable TLS"
+            )
+        return self
 {%- endif %}
 {%- if use_chromadb %}
     CHROMA_HOST: str = ""  # empty = embedded/persistent mode

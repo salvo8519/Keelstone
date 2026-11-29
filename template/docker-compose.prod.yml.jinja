@@ -1,3 +1,6 @@
+{#- Keelstone: Qdrant runs with this key and the API and the workers send it; Compose stops when
+    it is missing or empty (an empty key would turn Qdrant's authentication off). #}
+{%- set qdrant_api_key = "${QDRANT_API_KEY:?QDRANT_API_KEY is required (openssl rand -hex 32)}" %}
 {%- if enable_docker %}
 # Production configuration
 {%- if include_traefik_service %}
@@ -171,6 +174,7 @@ services:
 {%- if use_qdrant %}
       - QDRANT_HOST=qdrant
       - QDRANT_PORT=6333
+      - QDRANT_API_KEY={{ qdrant_api_key }}
 {%- endif %}
 {%- if use_celery %}
       - CELERY_BROKER_URL=redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/0
@@ -195,6 +199,9 @@ services:
     networks:
       - traefik-public
       - backend-internal
+{%- if use_qdrant %}
+      - vector-store
+{%- endif %}
     labels:
       - "traefik.enable=true"
       - "traefik.http.routers.{{ project_slug }}-api.rule=Host(`api.${DOMAIN:?DOMAIN is required}`)"
@@ -206,10 +213,16 @@ services:
 {%- elif include_nginx_service %}
     networks:
       - backend-internal
+{%- if use_qdrant %}
+      - vector-store
+{%- endif %}
     # No ports exposed - nginx handles external traffic
 {%- else %}
     networks:
       - backend-internal
+{%- if use_qdrant %}
+      - vector-store
+{%- endif %}
     ports:
       - "{{ backend_port }}:{{ backend_port }}"
 {%- endif %}
@@ -390,13 +403,17 @@ services:
   qdrant:
     image: qdrant/qdrant:v1.19.2
     container_name: {{ project_slug }}_qdrant
-    # NO external ports in production - only accessible within backend-internal network
+    # Keelstone: every request needs the key (REST and gRPC) except the health endpoints, and
+    # only the API and the workers share the network of Qdrant (vector-store); no published port.
+    environment:
+      - QDRANT__SERVICE__API_KEY={{ qdrant_api_key }}
     volumes:
       - qdrant_data:/qdrant/storage
     networks:
-      - backend-internal
+      - vector-store
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:6333/healthz"]
+      # The Qdrant image has no curl, so the upstream check never passed.
+      test: ["CMD-SHELL", "{{ qdrant_health_check }}"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -439,11 +456,15 @@ services:
 {%- if use_qdrant %}
       - QDRANT_HOST=qdrant
       - QDRANT_PORT=6333
+      - QDRANT_API_KEY={{ qdrant_api_key }}
 {%- endif %}
       - CELERY_BROKER_URL=redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/0
       - CELERY_RESULT_BACKEND=redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/0
     networks:
       - backend-internal
+{%- if use_qdrant %}
+      - vector-store
+{%- endif %}
     depends_on:
       app:
         condition: service_started
@@ -486,11 +507,15 @@ services:
 {%- if use_qdrant %}
       - QDRANT_HOST=qdrant
       - QDRANT_PORT=6333
+      - QDRANT_API_KEY={{ qdrant_api_key }}
 {%- endif %}
       - CELERY_BROKER_URL=redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/0
       - CELERY_RESULT_BACKEND=redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/0
     networks:
       - backend-internal
+{%- if use_qdrant %}
+      - vector-store
+{%- endif %}
     depends_on:
       app:
         condition: service_started
@@ -583,11 +608,15 @@ services:
 {%- if use_qdrant %}
       - QDRANT_HOST=qdrant
       - QDRANT_PORT=6333
+      - QDRANT_API_KEY={{ qdrant_api_key }}
 {%- endif %}
       - TASKIQ_BROKER_URL=redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/1
       - TASKIQ_RESULT_BACKEND=redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/1
     networks:
       - backend-internal
+{%- if use_qdrant %}
+      - vector-store
+{%- endif %}
     depends_on:
       app:
         condition: service_started
@@ -630,11 +659,15 @@ services:
 {%- if use_qdrant %}
       - QDRANT_HOST=qdrant
       - QDRANT_PORT=6333
+      - QDRANT_API_KEY={{ qdrant_api_key }}
 {%- endif %}
       - TASKIQ_BROKER_URL=redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/1
       - TASKIQ_RESULT_BACKEND=redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/1
     networks:
       - backend-internal
+{%- if use_qdrant %}
+      - vector-store
+{%- endif %}
     depends_on:
       app:
         condition: service_started
@@ -683,6 +716,7 @@ services:
 {%- if use_qdrant %}
       - QDRANT_HOST=qdrant
       - QDRANT_PORT=6333
+      - QDRANT_API_KEY={{ qdrant_api_key }}
 {%- endif %}
       - ARQ_REDIS_HOST=redis
       - ARQ_REDIS_PORT=6379
@@ -691,6 +725,9 @@ services:
       - ARQ_REDIS_PASSWORD=${REDIS_PASSWORD:?REDIS_PASSWORD is required}
     networks:
       - backend-internal
+{%- if use_qdrant %}
+      - vector-store
+{%- endif %}
     depends_on:
       app:
         condition: service_started
@@ -822,6 +859,13 @@ networks:
     ipam:
       config:
         - subnet: ${PROXY_NETWORK_SUBNET:-{{ proxy_network_subnet }}}
+{%- endif %}
+{%- if use_qdrant %}
+  # Keelstone: Qdrant and its clients only (the API and the workers), so the other containers of
+  # backend-internal (database, Redis, object storage, proxy) cannot reach the vectors.
+  vector-store:
+    driver: bridge
+    internal: true
 {%- endif %}
 {%- if enable_redis %}
 

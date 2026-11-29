@@ -118,6 +118,7 @@ def test_prod_local_secrets_start_in_production(render: Render) -> None:
     assert result.returncode == 0, result.stderr[-3000:]
     checked = set(json.loads(result.stdout.strip().splitlines()[-1]))
     assert {"SECRET_KEY", "POSTGRES_PASSWORD", "S3_ACCESS_KEY", "S3_SECRET_KEY"} <= checked
+    assert "QDRANT_API_KEY" in checked, "the key Qdrant runs with in production"
 
 
 def test_default_project_frontend_passes_its_checks(render: Render) -> None:
@@ -222,31 +223,32 @@ def test_default_project_compose_stacks_are_valid(render: Render) -> None:
         waits_for = app["depends_on"]["garage-init"]["condition"]
         assert waits_for == "service_completed_successfully", name
         assert "--forwarded-allow-ips" not in " ".join(app["command"]), name
-    incomplete = project / ".env.incomplete"
-    incomplete.write_text(
-        "".join(
-            line + "\n"
-            for line in (project / ".env.prod-local").read_text(encoding="utf-8").splitlines()
-            if not line.startswith("ACME_EMAIL=")
-        ),
-        encoding="utf-8",
-    )
-    refused = subprocess.run(
-        [
-            "docker",
-            "compose",
-            "--env-file",
-            str(incomplete),
-            "-f",
-            "docker-compose.prod.yml",
-            "config",
-        ],
-        cwd=project,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert refused.returncode != 0 and "ACME_EMAIL is required" in refused.stderr
+    # One required variable missing at a time: Compose reports only the first one it meets, and
+    # which one comes first depends on its version.
+    for variable, message in (
+        ("ACME_EMAIL", "ACME_EMAIL is required"),
+        # Qdrant runs with a key, which the API and the workers send: none starts without it.
+        ("QDRANT_API_KEY", "QDRANT_API_KEY is required"),
+    ):
+        incomplete = project / ".env.incomplete"
+        incomplete.write_text(
+            "".join(
+                line + "\n"
+                for line in (project / ".env.prod-local").read_text(encoding="utf-8").splitlines()
+                if not line.startswith(f"{variable}=")
+            ),
+            encoding="utf-8",
+        )
+        command = ["docker", "compose", "--env-file", str(incomplete)]
+        command += ["-f", "docker-compose.prod.yml", "config"]
+        refused = subprocess.run(
+            command,
+            cwd=project,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert refused.returncode != 0 and message in refused.stderr, (variable, refused.stderr)
     assert local["app"]["environment"]["ENVIRONMENT"] == "production"
     assert local["frontend"]["build"]["args"]["VITE_API_URL"] == "http://localhost:8000"
     images = {svc.get("image") for svc in resolved["prod"]["services"].values()}

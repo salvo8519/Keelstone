@@ -95,7 +95,8 @@ These are used to sign JWTs and authenticate service-to-service calls. Rotate at
 - [ ] Cloud: provision via Zilliz Cloud, set `MILVUS_URI` + `MILVUS_TOKEN`.
 {%- elif use_qdrant %}
 - [ ] Local: `docker compose up -d qdrant`.
-- [ ] Cloud: provision Qdrant Cloud, set `QDRANT_URL` + `QDRANT_API_KEY`.
+- [ ] Production stack: set `QDRANT_API_KEY` in `backend/.env` (`openssl rand -hex 32`); Qdrant and the application read it there.
+- [ ] Cloud: provision Qdrant Cloud, set `QDRANT_HOST`, `QDRANT_API_KEY` and `QDRANT_HTTPS=true`.
 {%- elif use_chromadb %}
 - [ ] Local: `docker compose up -d chroma` (or run embedded mode — set `CHROMA_HOST=localhost`).
 - [ ] No managed cloud service for Chroma; use Milvus or Qdrant in production.

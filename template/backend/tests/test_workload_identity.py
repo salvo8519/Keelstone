@@ -2,6 +2,7 @@
 
 import time
 import uuid
+from collections.abc import Callable
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -102,17 +103,19 @@ async def test_a_token_without_a_required_claim_is_refused(github, claim: str) -
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("token", "reason"),
+    ("make_token", "reason"),
+    # Built when the test runs: a token built at collection expires (300 s) before a long suite
+    # reaches it, and the refusal is then the expiry instead of the reason under test.
     [
-        ("not-a-jwt", "not a JWT"),
-        (_ci_token(iss="https://ci.example.com"), "the issuer is not trusted"),
-        (_ci_token(drop=("iss",)), "the issuer is not trusted"),
-        (_ci_token(repository="acme/other"), "no trust matches"),
+        (lambda: "not-a-jwt", "not a JWT"),
+        (lambda: _ci_token(iss="https://ci.example.com"), "the issuer is not trusted"),
+        (lambda: _ci_token(drop=("iss",)), "the issuer is not trusted"),
+        (lambda: _ci_token(repository="acme/other"), "no trust matches"),
     ],
 )
-async def test_a_refusal_says_why_for_the_log(github, token: str, reason: str) -> None:
+async def test_a_refusal_says_why_for_the_log(github, make_token: Callable[[], str], reason: str) -> None:
     with pytest.raises(wi.WorkloadRefused, match=reason):
-        await wi.verify(token, [TRUST])
+        await wi.verify(make_token(), [TRUST])
 
 
 @pytest.mark.anyio

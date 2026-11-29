@@ -218,6 +218,15 @@ storage_bucket:
   # Default bucket of the object storage: S3 bucket names allow no underscore.
   default: "{{ project_slug | replace('_', '-') }}"
 
+# --- Vector store ----------------------------------------------------------------
+qdrant_health_check:
+  type: str
+  when: false
+  # Single source of the health check of Qdrant in the Compose stacks. The Qdrant image has no
+  # curl; this is the probe of Qdrant's own Compose file (tools/compose/docker-compose.yaml),
+  # a TCP connection with bash. It needs no API key.
+  default: "bash -c ':> /dev/tcp/127.0.0.1/6333' || exit 1"
+
 # --- Provenance ----------------------------------------------------------------
 keelstone_url:
   type: str

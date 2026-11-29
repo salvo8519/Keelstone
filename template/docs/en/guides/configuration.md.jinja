@@ -301,7 +301,8 @@ AI_AVAILABLE_MODELS=["gpt-5.5","gpt-5.4","claude-opus-4-7"]
 |----------|---------|-------------|
 | `QDRANT_HOST` | `localhost` | Qdrant host |
 | `QDRANT_PORT` | `6333` | Qdrant port |
-| `QDRANT_API_KEY` | (empty) | Qdrant API key (optional) |
+| `QDRANT_API_KEY` | (empty) | Qdrant API key; required in staging and production |
+| `QDRANT_HTTPS` | `false` | TLS to Qdrant (Qdrant Cloud) |
 {%- endif %}
 
 {%- if use_chromadb %}
