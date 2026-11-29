@@ -108,6 +108,9 @@ msgstr "La collezione appartiene già a una knowledge base"
 msgid "Collection not found"
 msgstr "Collezione non trovata"
 
+msgid "Confirm your email address before accepting the invitation."
+msgstr "Conferma il tuo indirizzo email prima di accettare l'invito."
+
 msgid "Confirmation link is invalid or has expired"
 msgstr "Il link di conferma non è valido o è scaduto"
 

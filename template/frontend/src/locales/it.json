@@ -172,5 +172,16 @@
   "Your account is deactivated at once and signed out everywhere. Its data is deleted after the grace period; until then an administrator can cancel the deletion.": "Il tuo account viene disattivato subito e disconnesso ovunque. I suoi dati vengono eliminati dopo il periodo di tolleranza; fino ad allora un amministratore può annullare l'eliminazione.",
   "{{detail}} Organizations: {{names}}.": "{{detail}} Organizzazioni: {{names}}.",
   "Your own password, required to delete a user.": "La tua password, necessaria per eliminare un utente.",
-  "Your account signs in through single sign-on: if you signed in more than 5 minutes ago, sign out and sign in again before deleting a user.": "Il tuo account accede tramite single sign-on: se hai effettuato l'accesso più di 5 minuti fa, esci e accedi di nuovo prima di eliminare un utente."
+  "Your account signs in through single sign-on: if you signed in more than 5 minutes ago, sign out and sign in again before deleting a user.": "Il tuo account accede tramite single sign-on: se hai effettuato l'accesso più di 5 minuti fa, esci e accedi di nuovo prima di eliminare un utente.",
+  "This link has been withdrawn by whoever sent it.": "Questo link è stato ritirato da chi lo ha inviato.",
+  "Invitation": "Invito",
+  "You have been invited to join an organization. Accept only if you expected this invitation.": "Sei stato invitato a entrare in un'organizzazione. Accetta solo se aspettavi questo invito.",
+  "Accept the invitation": "Accetta l'invito",
+  "Invitation accepted. Opening your organizations...": "Invito accettato. Apertura delle tue organizzazioni...",
+  "To accept the invitation, sign in with the address that received it. Without an account, sign up with that address first.": "Per accettare l'invito, accedi con l'indirizzo che lo ha ricevuto. Se non hai un account, registrati prima con quell'indirizzo.",
+  "This link was sent to another address. Sign in with the address that received it, then open the link again from the e-mail.": "Questo link è stato inviato a un altro indirizzo. Accedi con l'indirizzo che lo ha ricevuto, poi apri di nuovo il link dall'e-mail.",
+  "Confirm your e-mail address first: follow a sign-in link sent to it, then open this link again from its e-mail.": "Prima conferma il tuo indirizzo e-mail: segui un link di accesso inviato a quell'indirizzo, poi apri di nuovo questo link dalla sua e-mail.",
+  "A sign-in link has been sent to {{email}}.": "Un link di accesso è stato inviato a {{email}}.",
+  "Send a sign-in link to {{email}}": "Invia un link di accesso a {{email}}",
+  "The link could not be sent. Try again in a few minutes.": "Non è stato possibile inviare il link. Riprova tra qualche minuto."
 }

@@ -53,6 +53,9 @@ class RateLimitCategory:
     # client IP. These routes used AUTH per IP as well, so behind a shared address (a company
     # network) one user's attempts locked colleagues out of signing in.
     REAUTH = "reauth"
+    # Keelstone: invitation accepts, per user. A token cannot be guessed; the limit keeps one
+    # session from spending the server on attempts.
+    INVITATION = "invitation"
 
 
 # Default fallback limits (used when plan features don't define limits)
@@ -71,6 +74,7 @@ DEFAULT_RATE_LIMITS: dict[str, RateLimitRule] = {
     RateLimitCategory.REAUTH: RateLimitRule(
         per_user=5, period_seconds=900, per_ip=20, ip_period_seconds=900
     ),
+    RateLimitCategory.INVITATION: RateLimitRule(per_user=10, period_seconds=900),
 }
 
 # Keelstone: categories whose routes are refused (503) when the storage cannot count a call,

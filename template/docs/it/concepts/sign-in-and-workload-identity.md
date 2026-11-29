@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/sign-in-and-workload-identity.md source_hash: 3db95a0cb38e -->
+<!-- i18n source: concepts/sign-in-and-workload-identity.md source_hash: 051b77e2816f -->
 # Accesso e identità dei workload
 
 Le persone accedono con una password o tramite il provider di identità della propria azienda.
@@ -93,6 +93,31 @@ password, chiude prima la sessione che il browser ha già, così il suo refresh 
 non solo sostituito; un link rifiutato dopo il clic lascia quindi il browser disconnesso, e la
 pagina propone l'accesso. Il frontend non ha ancora un modulo per chiedere un link di
 accesso: lo invia `POST /api/v1/auth/magic-link/request`.
+
+Un invito a un'organizzazione apre `/invitations`, anch'esso con il token nel frammento. La
+pagina accetta l'invito con un clic, non al caricamento, e solo per l'account dell'indirizzo
+invitato una volta confermato quell'indirizzo: chiunque può registrare un indirizzo, quindi un
+account che non ha dimostrato di controllarlo viene rifiutato (`unverified`, un `403`) e riceve
+la proposta di un link di accesso, che conferma l'indirizzo; il lettore riapre poi l'invito
+dalla sua e-mail. Anche per ritirare un invito l'invitato deve aver confermato l'indirizzo. A chi non ha effettuato l'accesso la pagina propone di accedere o di
+registrarsi con quell'indirizzo; il token attende nel `sessionStorage` della scheda, mai in un
+indirizzo, per al massimo 30 minuti dalla prima visita, e l'accesso riporta il lettore alla pagina. La pagina
+dimentica il token quando l'invito è concluso, e così fa la fine di una sessione (un'uscita, un
+cambio di account), perché chi usa il browser dopo non lo trovi; dopo un rifiuto per un altro
+account, il lettore riapre il link dall'e-mail. `POST /api/v1/invitations/accept` riceve il token
+nel corpo, così non arriva né al log degli accessi né ai log dell'API, e rifiuta una richiesta
+con il cookie di sessione che indica un altro sito o nessun sito. Un rifiuto indica il motivo in
+`details.reason`: `expired`, `used`, `revoked` (ritirato dall'organizzazione), `invalid` (anche
+quando l'organizzazione è stata eliminata), `wrong_account` (accesso con un altro indirizzo)
+oppure `unverified`; gli ultimi due sono `403`, così il browser conserva la sessione. Le
+accettazioni sono limitate per utente (10 ogni 15 minuti per impostazione predefinita, categoria
+`invitation`). I link inviati prima di questa versione portano il token nel percorso
+(`/invitations/<token>`): funzionano ancora fino alla scadenza, perché la pagina sposta il token
+nel frammento. Il server web del frontend non registra nel log quelle richieste e la loro pagina
+non invia il Referer (`frontend/nginx.conf`), ma un proxy davanti a esso le registra se non è
+configurato allo stesso modo. Limite noto: l'elenco degli inviti e la loro revoca
+(`DELETE /api/v1/invitations/{token}`) espongono ancora il token, che il database conserva in
+chiaro.
 
 Le e-mail dell'account (benvenuto, avviso di una registrazione con un indirizzo già noto, link
 di conferma, avvisi, link di reset e di accesso) sono eventi della

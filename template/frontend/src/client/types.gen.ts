@@ -1152,6 +1152,16 @@ export type ImpersonateResponse = {
 };
 
 /**
+ * InvitationAccept
+ */
+export type InvitationAccept = {
+    /**
+     * Token
+     */
+    token: string;
+};
+
+/**
  * InvitationCreate
  */
 export type InvitationCreate = {
@@ -6423,15 +6433,10 @@ export type invitationsCreateInvitationResponses = {
 export type invitationsCreateInvitationResponse = invitationsCreateInvitationResponses[keyof invitationsCreateInvitationResponses];
 
 export type invitationsAcceptInvitationData = {
-    body?: never;
-    path: {
-        /**
-         * Token
-         */
-        token: string;
-    };
+    body: InvitationAccept;
+    path?: never;
     query?: never;
-    url: '/api/v1/invitations/{token}/accept';
+    url: '/api/v1/invitations/accept';
 };
 
 export type invitationsAcceptInvitationErrors = {
