@@ -37,6 +37,9 @@ from app.core.security import (
     verify_and_update_password,
     verify_password,
 {%- if enable_email %}
+    LINK_INVALID,
+    LINK_USED,
+    link_token_refusal,
     names_current_address,
     verify_special_token,
 {%- endif %}
@@ -85,6 +88,13 @@ def _claiming_address(user: User, update_data: dict[str, Any]) -> dict[str, Any]
         claimed |= {"oauth_provider": None, "oauth_id": None}
 {%- endif %}
     return claimed
+{%- if enable_email %}
+
+
+def _refused_sign_in_link(reason: str) -> AuthenticationError:
+    """Keelstone: the refusal of a sign-in link, with its reason for the page of the link."""
+    return AuthenticationError(message="Magic link is invalid or has expired", details={"reason": reason})
+{%- endif %}
 
 
 def _ending_sessions(update_data: dict[str, Any], *, always: bool = False) -> dict[str, Any]:
@@ -607,22 +617,31 @@ class UserService:
         Caller is responsible for minting access/refresh tokens for the returned
         user. Bumping the epoch here is what makes the link single-use, so this
         must run before the caller issues any credential.
+
+        Keelstone: every refusal names its reason in ``details.reason`` (``LINK_EXPIRED``,
+        ``LINK_USED``, ``LINK_INVALID`` of ``app/core/security.py``), which the page of the link
+        translates.
         """
         payload = verify_special_token(token, expected_type="magic_link")
         if payload is None or "sub" not in payload:
-            raise AuthenticationError(message="Magic link is invalid or has expired")
+            raise _refused_sign_in_link(link_token_refusal(token, "magic_link"))
         try:
             user_id = UUID(str(payload["sub"]))
         except (TypeError, ValueError) as exc:
-            raise AuthenticationError(
-                message="Magic link is invalid or has expired"
-            ) from exc
-
-        user = await self._redeeming(user_id)
+            raise _refused_sign_in_link(LINK_INVALID) from exc
+        try:
+            user = await self._redeeming(user_id)
+        except NotFoundError:
+            # The account is gone: the link is of no use, and its id is not given back.
+            raise _refused_sign_in_link(LINK_INVALID) from None
 
         # Keelstone: the link must also have been sent to the address the account has now.
-        if payload.get("mle") != user.magic_link_epoch or not names_current_address(payload, user):
-            raise AuthenticationError(message="Magic link is invalid or has expired")
+        # The epoch moves when a sign-in link is redeemed (this one or a later one) and when the
+        # address changes: either way the link has been used up.
+        if payload.get("mle") != user.magic_link_epoch:
+            raise _refused_sign_in_link(LINK_USED)
+        if not names_current_address(payload, user):
+            raise _refused_sign_in_link(LINK_INVALID)
 
         # Invalidates this link and every other one outstanding for the user.
         await user_repo.update(

@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/sign-in-and-workload-identity.md source_hash: 66fbbad4441b -->
+<!-- i18n source: concepts/sign-in-and-workload-identity.md source_hash: 3db95a0cb38e -->
 # Accesso e identità dei workload
 
 Le persone accedono con una password o tramite il provider di identità della propria azienda.
@@ -77,8 +77,22 @@ Il token di un link inviato per e-mail viaggia nel frammento dell'URL
 (`/reset-password#token=...`), che il browser non invia mai a un server, quindi resta fuori dai
 log del web server e dalle intestazioni Referer. Le pagine del frontend lo tolgono dalla barra
 degli indirizzi e dalla cronologia appena lo hanno letto, e leggono ancora la query string dei
-link inviati in precedenza. Il frontend non ha una pagina per i link di accesso
-(`/auth/magic-link`): un progetto che li offre costruisce quella pagina, che legge il frammento.
+link inviati in precedenza.
+
+Un link di accesso apre `/auth/magic-link`. La pagina non usa il link quando si carica: l'utente
+fa clic per accedere, così uno scanner di posta che apre il link, anche eseguendo la pagina, non
+lo consuma e non riceve la sessione. `POST /api/v1/auth/magic-link/verify` imposta allora i
+cookie di sessione, come l'accesso con password, e rifiuta una richiesta che indica un altro sito
+(login CSRF). Un link rifiutato indica il motivo in `details.reason`: `expired` (scaduto), `used`
+(già usato, o annullato da un link di accesso successivo o da un cambio di indirizzo) o
+`invalid` (non valido, anche per un account che non esiste più); la pagina spiega ciascuno nella
+lingua dell'utente e mostra il messaggio dell'API per un account rifiutato. Un link inoltrato da
+qualcun altro fa entrare chi lo apre nell'account del mittente: la pagina non lo chiama account
+di chi legge, e la dashboard indica l'account con cui si è entrati. Un accesso, con link o
+password, chiude prima la sessione che il browser ha già, così il suo refresh token è revocato e
+non solo sostituito; un link rifiutato dopo il clic lascia quindi il browser disconnesso, e la
+pagina propone l'accesso. Il frontend non ha ancora un modulo per chiedere un link di
+accesso: lo invia `POST /api/v1/auth/magic-link/request`.
 
 Le e-mail dell'account (benvenuto, avviso di una registrazione con un indirizzo già noto, link
 di conferma, avvisi, link di reset e di accesso) sono eventi della

@@ -215,5 +215,24 @@ class TestSingleUseTokens:
             assert "ada@example.com" not in token and "Ada" not in str(payload)
             assert names_current_address(payload, SimpleNamespace(email="ada@example.com"))
             assert not names_current_address(payload, SimpleNamespace(email="ada@new.example"))
+
+    def test_a_refused_link_says_whether_it_expired(self):
+        """Keelstone: only a genuine link of the expected type, past its expiry, is "expired";
+        a forged, altered or foreign token is "invalid" (the page of the link tells them apart)."""
+        from app.core.security import LINK_EXPIRED, LINK_INVALID, link_token_refusal
+
+        expired = create_magic_link_token(
+            "u", magic_link_epoch=0, address="ada@example.com", expires_delta=timedelta(seconds=-1)
+        )
+        current = create_magic_link_token("u", magic_link_epoch=0, address="ada@example.com")
+        reset = create_password_reset_token(
+            "u", current_password_hash=None, address="ada@example.com", expires_delta=timedelta(seconds=-1)
+        )
+
+        assert verify_special_token(expired, expected_type="magic_link") is None
+        assert link_token_refusal(expired, "magic_link") == LINK_EXPIRED
+        assert link_token_refusal(current[:-2] + "xx", "magic_link") == LINK_INVALID
+        assert link_token_refusal("not-a-token", "magic_link") == LINK_INVALID
+        assert link_token_refusal(reset, "magic_link") == LINK_INVALID
 {%- endif %}
 {%- endif %}

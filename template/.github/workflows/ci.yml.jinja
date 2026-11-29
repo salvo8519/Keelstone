@@ -108,8 +108,8 @@ jobs:
 {%- if use_frontend %}
 
   test-frontend:
-    # Keelstone: the official React frontend (Biome, translations, tsc and Vite). Its Playwright
-    # suite needs a running stack and is not part of this job.
+    # Keelstone: the official React frontend (Biome, translations, unit tests, tsc and Vite). Its
+    # Playwright suite needs a running stack and is not part of this job.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -131,6 +131,10 @@ jobs:
 
       - name: Check translations
         run: bun run i18n:check
+        working-directory: frontend
+
+      - name: Unit tests
+        run: bun run test:unit
         working-directory: frontend
 
       - name: Build

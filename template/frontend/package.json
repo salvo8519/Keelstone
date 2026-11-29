@@ -11,6 +11,7 @@
     "generate-client": "openapi-ts",
     "test": "bunx playwright test",
     "test:ui": "bunx playwright test --ui",
+    "test:unit": "bun test ./src",
     "i18n:check": "node scripts/check-i18n.mjs"
   },
   "dependencies": {

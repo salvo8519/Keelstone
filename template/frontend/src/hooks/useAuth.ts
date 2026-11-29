@@ -17,10 +17,13 @@ const isLoggedIn = () => {
   return session.isSignedIn()
 }
 
-// Keelstone: completes a sign-in (password or single sign-on) once the API has set the session
-// cookies. Returns true when the user's saved language differs from the interface's; the page
-// is then reloaded in it.
+// Keelstone: completes a sign-in (password, single sign-on or a link sent by e-mail) once the
+// API has set the session cookies. Returns true when the user's saved language differs from the
+// interface's; the page is then reloaded in it. A sign-in starts from a clean session: a link
+// can be followed while another account is signed in, whose active organization must not be
+// sent on behalf of the new one.
 const completeSignIn = async (): Promise<boolean> => {
+  session.signOut()
   session.markSignedIn()
   const { locale } = (await UsersService.readCurrentUser()).data
   if (isSupported(locale) && locale !== currentLanguage()) {
@@ -28,6 +31,25 @@ const completeSignIn = async (): Promise<boolean> => {
     return true
   }
   return false
+}
+
+// Keelstone: ends the browser's session before another sign-in replaces it. The API revokes the
+// refresh token of its cookie (sent only to /auth/session) and removes the cookies; the new
+// sign-in would otherwise only overwrite them, leaving the previous session valid until it
+// expires. Nothing to do when there is no session; a failure still clears the local state.
+const endBrowserSession = async () => {
+  await AuthService.endSession().catch(() => undefined)
+  session.signOut()
+}
+
+// Keelstone: after a sign-in, the application opens; a full load when the language changed, so
+// that every text is read again in it (src/i18n.ts).
+const openApplication = (
+  languageChanged: boolean,
+  navigate: ReturnType<typeof useNavigate>,
+) => {
+  if (languageChanged) window.location.assign("/")
+  else navigate({ to: "/" })
 }
 
 const useAuth = () => {
@@ -60,6 +82,7 @@ const useAuth = () => {
   })
 
   const login = async (data: AccessToken): Promise<boolean> => {
+    await endBrowserSession()
     // The API sets the session cookies; the tokens in the body are for programs.
     await AuthService.login({ body: data })
     return completeSignIn()
@@ -67,19 +90,12 @@ const useAuth = () => {
 
   const loginMutation = useMutation({
     mutationFn: login,
-    onSuccess: (languageChanged) => {
-      if (languageChanged) {
-        window.location.assign("/")
-      } else {
-        navigate({ to: "/" })
-      }
-    },
+    onSuccess: (languageChanged) => openApplication(languageChanged, navigate),
     onError: handleError.bind(showErrorToast),
   })
 
   const logout = async () => {
-    await AuthService.endSession().catch(() => undefined)
-    session.signOut()
+    await endBrowserSession()
     queryClient.clear()
     navigate({ to: "/login" })
   }
@@ -92,5 +108,5 @@ const useAuth = () => {
   }
 }
 
-export { completeSignIn, isLoggedIn }
+export { completeSignIn, endBrowserSession, isLoggedIn, openApplication }
 export default useAuth

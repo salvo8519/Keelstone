@@ -70,9 +70,21 @@ twice at the same moment: the second redemption waits for the first and finds th
 The token of a link sent by e-mail travels in the URL fragment (`/reset-password#token=...`),
 which the browser never sends to a server, so it stays out of web server logs and Referer
 headers. The pages of the frontend remove it from the address bar and the history as soon as
-they have read it, and still read the query string of links sent before. The frontend has no
-page for sign-in links (`/auth/magic-link`): a project that offers them builds that page, which
-reads the fragment.
+they have read it, and still read the query string of links sent before.
+
+A sign-in link opens `/auth/magic-link`. The page does not redeem the link when it loads: the
+user clicks to sign in, so a mail scanner that opens the link, even one that runs the page,
+neither uses it up nor receives the session. `POST /api/v1/auth/magic-link/verify` then sets the
+session cookies, as a password sign-in does, and refuses a request that names another site
+(login CSRF). A refused link names its reason in `details.reason`: `expired`, `used` (redeemed,
+or voided by a later sign-in link or change of address) or `invalid` (also for an account that
+no longer exists); the page explains each in the user's language and shows the message of the
+API for a refused account. A link forwarded by someone else signs the reader into the sender's
+account: the page does not call it the reader's account, and the dashboard names the account
+signed in. A sign-in, by link or password, first ends the session the browser already has, so
+its refresh token is revoked and not only replaced; a link refused after the click therefore
+leaves the browser signed out, and the page offers the sign-in. The frontend has
+no form to ask for a sign-in link yet: `POST /api/v1/auth/magic-link/request` sends one.
 
 Account e-mails (welcome, notice of a registration with a known address, confirmation links,
 notices, reset and sign-in links) are events of the [transactional outbox](outbox.md), written
