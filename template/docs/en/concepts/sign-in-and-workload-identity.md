@@ -86,6 +86,31 @@ its refresh token is revoked and not only replaced; a link refused after the cli
 leaves the browser signed out, and the page offers the sign-in. The frontend has
 no form to ask for a sign-in link yet: `POST /api/v1/auth/magic-link/request` sends one.
 
+An invitation to an organization opens `/invitations`, with its token in the fragment as well.
+The page accepts the invitation on a click, not when it loads, and only for the account of the
+invited address once that address is confirmed: anyone can register an address, so an account
+that has not proved control of it is refused (`unverified`, a `403`) and offered a sign-in link,
+which confirms the address; the reader then opens the invitation again from its e-mail. The invitee withdraws an invitation only with a confirmed address as well. A
+reader who is not signed in is offered to sign in or to register with that address; the token
+waits in the `sessionStorage` of the tab, never in an address, for at most 30 minutes from the
+first visit, and the
+sign-in brings the reader back to the page. The page forgets the token once the invitation is
+settled, and so does the end of a session (a sign-out, a switch of account), so that whoever
+uses the browser next does not find it; after a refusal for another account, the reader opens
+the link again from the e-mail. `POST /api/v1/invitations/accept` takes the token in the body,
+so it reaches neither the access log nor the logs of the API, and refuses a request with the
+session cookie that names another site or no site at all. A refusal names its reason in
+`details.reason`: `expired`, `used`, `revoked` (withdrawn by the organization), `invalid` (also
+when the organization was deleted), `wrong_account` (signed in with another address) or
+`unverified`; the last two are `403`, so the browser keeps its session. Accepts are limited per
+user (10 every 15 minutes by default, category `invitation`). Links sent before this version
+carry the token in the path (`/invitations/<token>`): they still work until they expire, the
+page moving the token into the fragment. The web server of the frontend does not log those
+requests and their page sends no Referer (`frontend/nginx.conf`), but a proxy in front of it
+logs them unless configured the same way. Known limit: the list of invitations and their
+revocation (`DELETE /api/v1/invitations/{token}`) still expose the token, which the database
+stores in clear.
+
 Account e-mails (welcome, notice of a registration with a known address, confirmation links,
 notices, reset and sign-in links) are events of the [transactional outbox](outbox.md), written
 in the transaction of the change. A request that fails sends nothing, and a committed change

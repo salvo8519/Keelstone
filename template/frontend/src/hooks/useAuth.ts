@@ -9,6 +9,7 @@ import {
   UsersService,
 } from "@/client"
 import { currentLanguage, isSupported, setLanguage, t } from "@/i18n"
+import { pendingLink } from "@/lib/links"
 import { session } from "@/lib/session"
 import { handleError } from "@/utils"
 import useCustomToast from "./useCustomToast"
@@ -37,19 +38,25 @@ const completeSignIn = async (): Promise<boolean> => {
 // refresh token of its cookie (sent only to /auth/session) and removes the cookies; the new
 // sign-in would otherwise only overwrite them, leaving the previous session valid until it
 // expires. Nothing to do when there is no session; a failure still clears the local state.
+// The end of a session (a sign-out, a switch of account) also forgets a link kept for the
+// sign-in (lib/links.ts), so that whoever uses the browser next does not find it; a sign-in
+// that starts without a session is the round trip the link was kept for.
 const endBrowserSession = async () => {
+  if (session.isSignedIn()) pendingLink.clear()
   await AuthService.endSession().catch(() => undefined)
   session.signOut()
 }
 
-// Keelstone: after a sign-in, the application opens; a full load when the language changed, so
-// that every text is read again in it (src/i18n.ts).
+// Keelstone: after a sign-in, the application opens, or the page of the link that sent the user
+// to sign in (an invitation, lib/links.ts); a full load when the language changed, so that
+// every text is read again in it (src/i18n.ts).
 const openApplication = (
   languageChanged: boolean,
   navigate: ReturnType<typeof useNavigate>,
 ) => {
-  if (languageChanged) window.location.assign("/")
-  else navigate({ to: "/" })
+  const next = pendingLink.get()?.path ?? "/"
+  if (languageChanged) window.location.assign(next)
+  else navigate({ href: next })
 }
 
 const useAuth = () => {

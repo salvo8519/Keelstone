@@ -34,6 +34,24 @@ upstream frontend {
     server frontend:{{ frontend_port }};
 }
 
+# Keelstone: invitation links sent before their token moved into the fragment carry it in the
+# path (/invitations/<token>): those requests are not logged and their page sends no Referer,
+# as in the frontend's own server (frontend/nginx.conf). The address as requested is read.
+map $request_uri $legacy_link {
+    ~^/invitations/.+   1;
+    default             0;
+}
+
+map $legacy_link $log_request {
+    1         0;
+    default   1;
+}
+
+map $legacy_link $referrer_policy {
+    1         no-referrer;
+    default   strict-origin-when-cross-origin;
+}
+
 {% endif %}
 {% if use_celery %}
 upstream flower {
@@ -48,6 +66,9 @@ server {
     listen 80;
     listen [::]:80;
     server_name _;
+{% if use_frontend %}
+    access_log /var/log/nginx/access.log combined if=$log_request;
+{% endif %}
 
     # Let's Encrypt ACME challenge
     location /.well-known/acme-challenge/ {
@@ -135,6 +156,7 @@ server {
     listen [::]:443 ssl;
     http2 on;
     server_name ${DOMAIN:-localhost};
+    access_log /var/log/nginx/access.log combined if=$log_request;
 
     # SSL Configuration
     ssl_certificate /etc/nginx/ssl/cert.pem;
@@ -149,7 +171,7 @@ server {
     add_header X-Frame-Options "SAMEORIGIN" always;
     add_header X-Content-Type-Options "nosniff" always;
     add_header X-XSS-Protection "1; mode=block" always;
-    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    add_header Referrer-Policy $referrer_policy always;
     add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
 
     # Proxy settings

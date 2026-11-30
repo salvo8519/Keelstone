@@ -6,10 +6,16 @@ from fastapi import APIRouter, Query, status
 
 from app.api.deps import CurrentUser, InvitationSvc, SystemInvitationSvc
 from app.schemas.organization import (
+    InvitationAccept,
     InvitationCreate,
     InvitationList,
     InvitationRead,
 )
+{%- if enable_rate_limiting %}
+from app.services.rate_limit import RateLimitCategory, make_user_rate_limit_dep
+
+InvitationRateLimit = make_user_rate_limit_dep(RateLimitCategory.INVITATION)
+{%- endif %}
 
 org_router = APIRouter()
 token_router = APIRouter()
@@ -65,9 +71,16 @@ async def list_invitations(
     return InvitationList(items=items, total=len(items))
 
 
-@token_router.post("/invitations/{token}/accept", status_code=status.HTTP_204_NO_CONTENT, response_model=None)
+@token_router.post(
+    "/invitations/accept",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_model=None,
+{%- if enable_rate_limiting %}
+    dependencies=[InvitationRateLimit],
+{%- endif %}
+)
 async def accept_invitation(
-    token: str,
+    data: InvitationAccept,
     service: SystemInvitationSvc,
     user: CurrentUser,
 ) -> None:
@@ -75,8 +88,10 @@ async def accept_invitation(
 
     \f
     Keelstone: the invitee is not a member yet, so the database would refuse the membership;
-    the token proves the right, and the system session records the reason."""
-    await service.accept(token, accepting_user_id=user.id)
+    the token proves the right, and the system session records the reason. The token travels in
+    the body: upstream put it in the path, which the access log, the log of the system session
+    and the log of a refusal record. A refusal names its reason in ``details.reason``."""
+    await service.accept(data.token, accepting_user_id=user.id)
 
 
 @token_router.delete("/invitations/{token}", status_code=status.HTTP_204_NO_CONTENT, response_model=None)

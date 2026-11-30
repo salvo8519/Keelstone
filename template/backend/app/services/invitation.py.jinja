@@ -4,10 +4,8 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import settings
 from app.core.exceptions import (
     AlreadyExistsError,
-    AuthenticationError,
     AuthorizationError,
     BadRequestError,
     NotFoundError,
@@ -16,15 +14,32 @@ from app.core.exceptions import (
 {%- if enable_email %}
 from app.core.i18n import N_, gettext
 {%- endif %}
+from app.core.security import (
+    LINK_EXPIRED,
+    LINK_INVALID,
+    LINK_REVOKED,
+    LINK_UNVERIFIED,
+    LINK_USED,
+    LINK_WRONG_ACCOUNT,
+)
 from app.db.models.organization import InvitationStatus, OrgRole
 from app.repositories import invitation_repo, member_repo, organization_repo, user_repo
 {%- if enable_email %}
-from app.services.email.service import EmailService, get_email_service
+from app.services.email.service import EmailService, frontend_link, get_email_service
 {%- endif %}
 
 logger = logging.getLogger(__name__)
 
 _ADMIN_INVITABLE_ROLES = {OrgRole.MEMBER.value, OrgRole.VIEWER.value}
+
+# Keelstone: why an invitation that is no longer pending cannot be accepted (``details.reason``,
+# translated by the page of the link, frontend/src/routes/invitations/index.tsx).
+_CLOSED_REASONS = {
+    InvitationStatus.ACCEPTED.value: LINK_USED,
+    InvitationStatus.EXPIRED.value: LINK_EXPIRED,
+    InvitationStatus.REVOKED.value: LINK_REVOKED,
+    InvitationStatus.REJECTED.value: LINK_REVOKED,
+}
 
 
 class InvitationService:
@@ -88,8 +103,8 @@ class InvitationService:
         try:
             org = await organization_repo.get_by_id(self.db, organization_id)
             requester_user = await user_repo.get_by_id(self.db, requester_id)
-            frontend = settings.FRONTEND_URL.rstrip("/")
-            accept_url = f"{frontend}/invitations/{invite.token}"
+            # Keelstone: the token travels in the fragment, out of every server log and Referer.
+            accept_url = frontend_link("/invitations", invite.token)
             # Keelstone: the invitee may have no account yet: the organization's language.
             language = EmailService.language(org.default_locale if org else None)
             await get_email_service().send_invitation(
@@ -126,24 +141,43 @@ class InvitationService:
         )
 
     async def accept(self, token: str, accepting_user_id: UUID):
+        """Make the signed-in user a member of the organization of the invitation ``token``.
+
+        Keelstone: every refusal names its reason in ``details.reason`` (``LINK_*`` of
+        ``app/core/security.py``), which the page of the link translates. The refusals of
+        another account and of an address not confirmed yet are 403s, not 401s: the browser
+        takes a 401 for an expired session.
+        """
         invite = await invitation_repo.get_by_token(self.db, token)
         if not invite:
-            raise NotFoundError(message="Invitation not found or already used")
+            # Also the invitation of a deleted organization, removed with it.
+            raise NotFoundError(
+                message="Invitation not found or already used", details={"reason": LINK_INVALID}
+            )
 
         if invite.status != InvitationStatus.PENDING.value:
             raise BadRequestError(
                 message="Invitation is no longer valid",
-                details={"status": invite.status},
+                details={"status": invite.status, "reason": _CLOSED_REASONS.get(invite.status, LINK_INVALID)},
             )
 
+        # Keelstone: upstream also revoked the invitation here, which the rollback of the refusal
+        # undid (and which would have reported an expired invitation as withdrawn).
         if invite.expires_at and invite.expires_at < datetime.now(UTC):
-            await invitation_repo.revoke(self.db, invite)
-            raise BadRequestError(message="Invitation has expired")
+            raise BadRequestError(message="Invitation has expired", details={"reason": LINK_EXPIRED})
 
         accepting_user = await user_repo.get_by_id(self.db, accepting_user_id)
         if not accepting_user or accepting_user.email.lower() != invite.email:
-            raise AuthenticationError(
-                message="This invitation was sent to a different email address."
+            raise AuthorizationError(
+                message="This invitation was sent to a different email address.",
+                details={"reason": LINK_WRONG_ACCOUNT},
+            )
+        # Keelstone: anyone can register the invited address; only whoever proved control of it
+        # (a sign-in link, a password reset, a verified single sign-on) joins the organization.
+        if not accepting_user.email_verified:
+            raise AuthorizationError(
+                message="Confirm your email address before accepting the invitation.",
+                details={"reason": LINK_UNVERIFIED},
             )
 
         existing = await member_repo.get(
@@ -194,7 +228,12 @@ class InvitationService:
             self.db, organization_id=invite.organization_id, user_id=requester_id
         )
         accepting_user = await user_repo.get_by_id(self.db, requester_id)
-        is_own_invite = accepting_user and accepting_user.email.lower() == invite.email
+        # Keelstone: as for accepting, the invitee is whoever confirmed the invited address.
+        is_own_invite = (
+            accepting_user is not None
+            and accepting_user.email.lower() == invite.email
+            and accepting_user.email_verified
+        )
 
         if not is_own_invite and (
             not requester or requester.role not in (OrgRole.OWNER.value, OrgRole.ADMIN.value)

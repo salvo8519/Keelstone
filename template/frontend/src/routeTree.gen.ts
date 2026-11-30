@@ -22,6 +22,8 @@ import { Route as LayoutOrganizationsRouteImport } from './routes/_layout/organi
 import { Route as LayoutSettingsRouteImport } from './routes/_layout/settings'
 import { Route as AuthCallbackRouteImport } from './routes/auth/callback'
 import { Route as AuthMagicLinkRouteImport } from './routes/auth/magic-link'
+import { Route as InvitationsIndexRouteImport } from './routes/invitations/index'
+import { Route as InvitationsTokenRouteImport } from './routes/invitations/$token'
 
 const LayoutRoute = LayoutRouteImport.update({
   id: '/_layout',
@@ -87,6 +89,16 @@ const AuthMagicLinkRoute = AuthMagicLinkRouteImport.update({
   path: '/auth/magic-link',
   getParentRoute: () => rootRouteImport,
 } as any)
+const InvitationsIndexRoute = InvitationsIndexRouteImport.update({
+  id: '/invitations/',
+  path: '/invitations/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const InvitationsTokenRoute = InvitationsTokenRouteImport.update({
+  id: '/invitations/$token',
+  path: '/invitations/$token',
+  getParentRoute: () => rootRouteImport,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof LayoutIndexRoute
@@ -101,6 +113,8 @@ export interface FileRoutesByFullPath {
   '/settings': typeof LayoutSettingsRoute
   '/auth/callback': typeof AuthCallbackRoute
   '/auth/magic-link': typeof AuthMagicLinkRoute
+  '/invitations/$token': typeof InvitationsTokenRoute
+  '/invitations/': typeof InvitationsIndexRoute
 }
 export interface FileRoutesByTo {
   '/confirm-email': typeof ConfirmEmailRoute
@@ -114,7 +128,9 @@ export interface FileRoutesByTo {
   '/settings': typeof LayoutSettingsRoute
   '/auth/callback': typeof AuthCallbackRoute
   '/auth/magic-link': typeof AuthMagicLinkRoute
+  '/invitations/$token': typeof InvitationsTokenRoute
   '/': typeof LayoutIndexRoute
+  '/invitations': typeof InvitationsIndexRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -130,7 +146,9 @@ export interface FileRoutesById {
   '/_layout/settings': typeof LayoutSettingsRoute
   '/auth/callback': typeof AuthCallbackRoute
   '/auth/magic-link': typeof AuthMagicLinkRoute
+  '/invitations/$token': typeof InvitationsTokenRoute
   '/_layout/': typeof LayoutIndexRoute
+  '/invitations/': typeof InvitationsIndexRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -147,6 +165,8 @@ export interface FileRouteTypes {
     | '/settings'
     | '/auth/callback'
     | '/auth/magic-link'
+    | '/invitations/$token'
+    | '/invitations/'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/confirm-email'
@@ -160,7 +180,9 @@ export interface FileRouteTypes {
     | '/settings'
     | '/auth/callback'
     | '/auth/magic-link'
+    | '/invitations/$token'
     | '/'
+    | '/invitations'
   id:
     | '__root__'
     | '/_layout'
@@ -175,7 +197,9 @@ export interface FileRouteTypes {
     | '/_layout/settings'
     | '/auth/callback'
     | '/auth/magic-link'
+    | '/invitations/$token'
     | '/_layout/'
+    | '/invitations/'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -187,6 +211,8 @@ export interface RootRouteChildren {
   SignupRoute: typeof SignupRoute
   AuthCallbackRoute: typeof AuthCallbackRoute
   AuthMagicLinkRoute: typeof AuthMagicLinkRoute
+  InvitationsTokenRoute: typeof InvitationsTokenRoute
+  InvitationsIndexRoute: typeof InvitationsIndexRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -282,6 +308,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthMagicLinkRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/invitations/': {
+      id: '/invitations/'
+      path: '/invitations'
+      fullPath: '/invitations/'
+      preLoaderRoute: typeof InvitationsIndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/invitations/$token': {
+      id: '/invitations/$token'
+      path: '/invitations/$token'
+      fullPath: '/invitations/$token'
+      preLoaderRoute: typeof InvitationsTokenRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
@@ -313,6 +353,8 @@ const rootRouteChildren: RootRouteChildren = {
   SignupRoute: SignupRoute,
   AuthCallbackRoute: AuthCallbackRoute,
   AuthMagicLinkRoute: AuthMagicLinkRoute,
+  InvitationsTokenRoute: InvitationsTokenRoute,
+  InvitationsIndexRoute: InvitationsIndexRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

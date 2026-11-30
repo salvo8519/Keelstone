@@ -390,3 +390,52 @@ def test_development_qdrant_listens_on_loopback_only(render: Render, stack: str)
     project = render(answers("defaults"))
     services = yaml.safe_load((project / stack).read_text(encoding="utf-8"))["services"]
     assert services["qdrant"]["ports"] == ["127.0.0.1:6333:6333"]
+
+
+def _nginx_maps(conf: str) -> dict[str, tuple[str, dict[str, str]]]:
+    """The ``map`` blocks of an nginx configuration: target variable -> (source, entries)."""
+    maps: dict[str, tuple[str, dict[str, str]]] = {}
+    for source, target, body in re.findall(r"map\s+(\$\w+)\s+(\$\w+)\s*\{([^}]*)\}", conf):
+        entries = dict(line.split(None, 1) for line in body.splitlines() if line.split())
+        maps[target] = (source, {key: value.rstrip(";").strip() for key, value in entries.items()})
+    return maps
+
+
+def _map_value(entries: dict[str, str], value: str) -> str:
+    """What an nginx ``map`` gives for ``value``: an exact key, then a regular expression."""
+    if value in entries:
+        return entries[value]
+    for key, result in entries.items():
+        if key.startswith("~") and re.search(key[1:], value):
+            return result
+    return entries["default"]
+
+
+def test_legacy_invitation_links_stay_out_of_the_frontend_logs(render: Render) -> None:
+    """Links of the earlier form carry their token in the path (issue #11): nginx does not log
+    them and their page sends no Referer, while the application still serves them."""
+    project = render(answers("defaults"))
+    conf = (project / "frontend" / "nginx.conf").read_text(encoding="utf-8")
+    headers = (project / "frontend" / "security-headers.conf").read_text(encoding="utf-8")
+    maps = _nginx_maps(conf)
+
+    # The address as requested: $uri is /index.html once the application route has answered.
+    source, legacy = maps["$legacy_link"]
+    assert source == "$request_uri"
+    _, logged = maps["$log_request"]
+    _, policy = maps["$referrer_policy"]
+
+    def outcome(path: str) -> tuple[str, str]:
+        flag = _map_value(legacy, path)
+        return _map_value(logged, flag), _map_value(policy, flag)
+
+    for path in ["/invitations/abc", "/invitations/abc?x=1"]:
+        assert outcome(path) == ("0", "no-referrer"), path
+    for path in ["/invitations", "/invitations/", "/invitations?x=1", "/", "/assets/a.js"]:
+        assert outcome(path) == ("1", "strict-origin-when-cross-origin"), path
+    assert re.search(r"^\s*access_log\s+\S+\s+main\s+if=\$log_request;", conf, re.MULTILINE)
+    assert re.search(r"add_header Referrer-Policy \$referrer_policy always;", headers)
+    assert 'Referrer-Policy "' not in headers
+    # The legacy page is served by the application route, like every other page.
+    assert "try_files $uri /index.html;" in conf
+    assert "location ~" not in conf

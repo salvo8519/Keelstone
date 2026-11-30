@@ -1,6 +1,10 @@
 // Keelstone: test users are created through the public registration endpoint; the official
 // template used a private endpoint that the Keelstone backend does not expose.
-import { AuthService } from "../../src/client"
+import {
+  AuthService,
+  InvitationsService,
+  OrganizationsService,
+} from "../../src/client"
 import { client } from "../../src/client/client.gen"
 
 client.setConfig({
@@ -24,4 +28,34 @@ export const createUser = async ({
 // Keelstone: the frontend has no form for it yet; the API sends the link to a registered address.
 export const requestSignInLink = async (email: string) => {
   await AuthService.requestMagicLink({ body: { email }, throwOnError: true })
+}
+
+// Keelstone: the frontend has no form to invite yet; an owner creates a team organization and
+// invites `email` through the API, which e-mails the link.
+export const inviteToNewOrganization = async ({
+  owner,
+  email,
+  name,
+}: {
+  owner: { email: string; password: string }
+  email: string
+  name: string
+}) => {
+  const { data: tokens } = await AuthService.login({
+    body: { username: owner.email, password: owner.password },
+    throwOnError: true,
+  })
+  const headers = { Authorization: `Bearer ${tokens.access_token}` }
+  const { data: organization } = await OrganizationsService.createOrganization({
+    body: { name },
+    headers,
+    throwOnError: true,
+  })
+  await InvitationsService.createInvitation({
+    path: { org_id: organization.id },
+    body: { email, role: "member" },
+    headers: { ...headers, "X-Organization-Id": organization.id },
+    throwOnError: true,
+  })
+  return organization
 }

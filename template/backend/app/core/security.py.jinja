@@ -426,6 +426,9 @@ def verify_special_token(token: str, expected_type: str) -> dict[str, Any] | Non
 LINK_EXPIRED = "expired"
 LINK_USED = "used"
 LINK_INVALID = "invalid"
+LINK_REVOKED = "revoked"  # withdrawn by whoever sent it (an invitation)
+LINK_WRONG_ACCOUNT = "wrong_account"  # sent to another address than the signed-in account's
+LINK_UNVERIFIED = "unverified"  # the signed-in account has not confirmed its address yet
 
 
 def link_token_refusal(token: str, expected_type: str) -> str:

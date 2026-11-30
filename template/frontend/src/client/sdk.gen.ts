@@ -1864,8 +1864,12 @@ export class InvitationsService {
     public static acceptInvitation<ThrowOnError extends boolean = true>(options: Options<invitationsAcceptInvitationData, ThrowOnError>): RequestResult<invitationsAcceptInvitationResponses, invitationsAcceptInvitationErrors, ThrowOnError> {
         return (options.client ?? client).post<invitationsAcceptInvitationResponses, invitationsAcceptInvitationErrors, ThrowOnError>({
             security: [{ scheme: 'bearer', type: 'http' }],
-            url: '/api/v1/invitations/{token}/accept',
-            ...options
+            url: '/api/v1/invitations/accept',
+            ...options,
+            headers: {
+                'Content-Type': 'application/json',
+                ...options.headers
+            }
         });
     }
     
