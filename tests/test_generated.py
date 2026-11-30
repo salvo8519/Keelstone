@@ -177,6 +177,7 @@ def test_default_project_compose_stacks_are_valid(render: Render) -> None:
     _run(["cp", "backend/.env.example", "backend/.env"], project)
     _run(["make", "-s", ".env.prod-local"], project)
     stacks = {
+        "base": ["-f", "docker-compose.yml"],
         "dev": ["-f", "docker-compose.dev.yml"],
         "frontend": ["-f", "docker-compose.frontend.yml"],
         "prod": ["--env-file", ".env.prod-local", "-f", "docker-compose.prod.yml"],
@@ -199,8 +200,19 @@ def test_default_project_compose_stacks_are_valid(render: Render) -> None:
     # interface, the Valkey password off every command line, forwarded headers from the proxy.
     assert (project / ".env.prod-local").stat().st_mode & 0o077 == 0
     for name in ("app", "frontend"):
-        assert {port["host_ip"] for port in local[name]["ports"]} == {"127.0.0.1"}, name
+        assert local[name]["ports"], name
+    # Every stack of the developer's machine, as Compose resolves it, publishes on the loopback
+    # interface only (issue 16): an address Compose did not read would mean every interface.
     questions = next(yaml.safe_load_all((ROOT / "copier.yml").read_text(encoding="utf-8")))
+    loopback = questions["local_bind_address"]["default"]
+    for stack in ("base", "dev", "frontend", "prod-local"):
+        ports = [
+            (name, port)
+            for name, service in resolved[stack]["services"].items()
+            for port in service.get("ports", [])
+        ]
+        assert ports, stack
+        assert {port.get("host_ip") for _, port in ports} == {loopback}, (stack, ports)
     proxy_subnet = questions["proxy_network_subnet"]["default"]
     password = dict(
         line.split("=", 1)

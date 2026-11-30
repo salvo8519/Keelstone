@@ -16,6 +16,25 @@ make dev
 `make dev` builds the backend image and starts the services with Docker Compose. `make help`
 lists every command.
 
+## Reach the stack from another machine
+
+The stacks of a developer's machine (`docker-compose.yml`, `docker-compose.dev.yml`,
+`docker-compose.frontend.yml`, `docker-compose.prod-local.yml`) publish every port on
+`127.0.0.1` only, and `make run` serves the API on the same address. Nothing is reachable from
+the network: Docker publishes ports past host firewalls such as ufw and firewalld, and
+development databases often hold real documents loaded for testing.
+
+When the stack runs on a remote development machine, forward the ports you need through SSH
+and open them on your own machine as `localhost`:
+
+```bash
+ssh -N -L 8000:localhost:8000 -L 3000:localhost:3000 you@dev-machine
+```
+
+This forwards the API (8000) and the frontend (3000); add `-L 5432:localhost:5432` for a
+database client. The browser loads the frontend and calls the API on `localhost`, so the
+default API address of the frontend and the allowed origins of the API work unchanged.
+
 ## Work on the backend
 
 ```bash

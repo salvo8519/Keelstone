@@ -1,4 +1,4 @@
-<!-- i18n source: getting-started.md source_hash: 5d8d985772e4 -->
+<!-- i18n source: getting-started.md source_hash: 6b148d33c7c1 -->
 # Per iniziare
 
 ## Requisiti
@@ -16,6 +16,26 @@ make dev
 
 `make dev` costruisce l'immagine del backend e avvia i servizi con Docker Compose. `make help`
 elenca tutti i comandi.
+
+## Raggiungere lo stack da un'altra macchina
+
+Gli stack della macchina dello sviluppatore (`docker-compose.yml`, `docker-compose.dev.yml`,
+`docker-compose.frontend.yml`, `docker-compose.prod-local.yml`) pubblicano ogni porta solo su
+`127.0.0.1`, e `make run` serve l'API sullo stesso indirizzo. Nulla è raggiungibile dalla rete:
+Docker pubblica le porte scavalcando i firewall dell'host come ufw e firewalld, e i database di
+sviluppo contengono spesso documenti reali caricati per le prove.
+
+Quando lo stack gira su una macchina di sviluppo remota, si inoltrano via SSH le porte che
+servono e le si apre sulla propria macchina come `localhost`:
+
+```bash
+ssh -N -L 8000:localhost:8000 -L 3000:localhost:3000 tu@macchina-di-sviluppo
+```
+
+Il comando inoltra l'API (8000) e il frontend (3000); per un client del database si aggiunge
+`-L 5432:localhost:5432`. Il browser carica il frontend e chiama l'API su `localhost`, quindi
+l'indirizzo predefinito dell'API nel frontend e le origini ammesse dall'API funzionano senza
+modifiche.
 
 ## Lavorare sul backend
 

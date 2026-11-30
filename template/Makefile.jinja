@@ -176,11 +176,12 @@ prod-logs: ## Follow the logs of the production stack
 
 ##@ Backend without Docker
 
+# Keelstone: the API listens on this machine only, like the ports of the development stacks.
 run: ## Start the API with reload on change
-	uv run --directory backend {{ project_slug }} server run --reload
+	uv run --directory backend {{ project_slug }} server run --host {{ local_bind_address }} --port {{ backend_port }} --reload
 
 run-prod: ## Start the API as in production (no reload)
-	uv run --directory backend {{ project_slug }} server run --host 0.0.0.0 --port {{ backend_port }}
+	uv run --directory backend {{ project_slug }} server run --host {{ local_bind_address }} --port {{ backend_port }}
 
 routes: ## List the API routes
 	uv run --directory backend {{ project_slug }} server routes
