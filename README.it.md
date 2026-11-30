@@ -1,4 +1,4 @@
-<!-- i18n source: README.md source_hash: 8d1c45248e96 -->
+<!-- i18n source: README.md source_hash: 59417e8372fc -->
 <p align="center">
   <img src="docs/_shared/assets/brand/mark.svg" alt="Keelstone" width="96">
 </p>
