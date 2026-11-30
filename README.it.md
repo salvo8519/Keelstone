@@ -1,4 +1,4 @@
-<!-- i18n source: README.md source_hash: 59417e8372fc -->
+<!-- i18n source: README.md source_hash: 61a3b2bf26d3 -->
 <p align="center">
   <img src="docs/_shared/assets/brand/mark.svg" alt="Keelstone" width="96">
 </p>
@@ -115,8 +115,12 @@ registrata con la sua motivazione.
 Un progetto generato implementa controlli richiesti da ISO/IEC 27001:2022 e SOC 2, ognuno
 supportato da un file o da un test. Supporta un audit; non sostituisce i controlli
 dell'organizzazione. La [mappa completa](docs/it/concepts/security-controls.md) elenca ogni
-controllo, la sua evidenza e ciò che resta all'organizzazione. I percorsi indicati sono quelli
-di un progetto generato (in questo repository, sotto `template/backend/`).
+controllo, la sua evidenza e ciò che resta all'organizzazione. Lo stesso vale per i dati
+personali: il template fornisce la segregazione tra tenant, la cancellazione dell'account in
+due fasi, i record di audit pseudonimizzati e la conservazione limitata delle e-mail in
+uscita, mentre la conformità alla normativa sulla protezione dei dati resta a chi installa e
+gestisce il servizio. I percorsi indicati sono quelli di un progetto generato (in questo
+repository, sotto `template/backend/`).
 
 | Controllo | ISO 27001 | SOC 2 | Evidenza |
 | --- | --- | --- | --- |
