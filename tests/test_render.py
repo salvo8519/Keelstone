@@ -392,6 +392,48 @@ def test_development_qdrant_listens_on_loopback_only(render: Render, stack: str)
     assert services["qdrant"]["ports"] == ["127.0.0.1:6333:6333"]
 
 
+# The stacks that run on a developer's machine: the development stacks and the local rehearsal
+# of production. docker-compose.prod.yml is a deployment and publishes its proxy on purpose.
+LOCAL_STACKS = [
+    "docker-compose.yml",
+    "docker-compose.dev.yml",
+    "docker-compose.frontend.yml",
+    "docker-compose.prod-local.yml",
+]
+
+
+@pytest.mark.parametrize("case", list(CASES))
+def test_local_stacks_publish_on_loopback_only(render: Render, case: str) -> None:
+    """No port of a local stack is reachable from the network (issue 16)."""
+    project = render(answers(case))
+    loopback = _template_default("local_bind_address")
+    assert loopback == "127.0.0.1"
+    published = []
+    for stack in LOCAL_STACKS:
+        compose = yaml.safe_load((project / stack).read_text(encoding="utf-8")) or {}
+        for name, service in (compose.get("services") or {}).items():
+            for port in service.get("ports", []):
+                # Short syntax only, "address:host port:container port": a mapping or a value
+                # without an address would publish on every interface.
+                assert isinstance(port, str) and port.count(":") == 2, (stack, name, port)
+                assert port.split(":", 1)[0] == loopback, (stack, name, port)
+                published.append((stack, name))
+    assert ("docker-compose.dev.yml", "db") in published, "the check must see the stacks"
+    if CASES[case].get("web_frontend", "react") != "none":
+        assert ("docker-compose.frontend.yml", "frontend") in published
+        frontend = (project / "docker-compose.frontend.yml").read_text(encoding="utf-8")
+        assert "PUBLIC_HOST" not in frontend, "the browser reaches the API through localhost"
+    # The API run on the host (make run) listens on the same address, and so does the command
+    # it calls when run without one; the backend image passes 0.0.0.0 explicitly.
+    makefile = (project / "Makefile").read_text(encoding="utf-8")
+    assert f"server run --host {loopback} " in makefile
+    assert "--host 0.0.0.0" not in makefile
+    cli = (project / "backend" / "cli" / "commands.py").read_text(encoding="utf-8")
+    assert f'@click.option("--host", default="{loopback}"' in cli
+    dockerfile = (project / "backend" / "Dockerfile").read_text(encoding="utf-8")
+    assert '"--host", "0.0.0.0"' in dockerfile
+
+
 def _nginx_maps(conf: str) -> dict[str, tuple[str, dict[str, str]]]:
     """The ``map`` blocks of an nginx configuration: target variable -> (source, entries)."""
     maps: dict[str, tuple[str, dict[str, str]]] = {}

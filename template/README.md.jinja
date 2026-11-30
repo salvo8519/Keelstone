@@ -70,6 +70,10 @@ Then:
 mounted and reload on change, waits for PostgreSQL and applies pending migrations. Re-run it
 after any change.
 
+Every port of the development stacks is published on `{{ local_bind_address }}` only, so
+nothing is reachable from the network. On a remote development machine, reach the stack through
+an SSH tunnel (`docs/en/getting-started.md`, "Reach the stack from another machine").
+
 To run the backend on the host instead (breakpoints, IDE debugging):
 
 ```bash

@@ -205,6 +205,17 @@ proxy_network_subnet:
   # (FORWARDED_ALLOW_IPS); both can be changed with PROXY_NETWORK_SUBNET in backend/.env.
   default: 10.250.250.0/24
 
+# --- Local stacks ----------------------------------------------------------------
+local_bind_address:
+  type: str
+  when: false
+  # Single source of the address on which the stacks of a developer's machine publish their
+  # ports (docker-compose.yml, docker-compose.dev.yml, docker-compose.frontend.yml,
+  # docker-compose.prod-local.yml) and on which `make run` serves the API: the loopback
+  # interface, so nothing is reachable from the network. Docker publishes ports past ufw and
+  # firewalld. Another machine reaches them through an SSH tunnel (docs/en/getting-started.md).
+  default: 127.0.0.1
+
 # --- Object storage --------------------------------------------------------------
 garage_image:
   type: str

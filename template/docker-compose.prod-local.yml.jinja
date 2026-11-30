@@ -30,7 +30,7 @@ services:
 {%- endif %}
     # Published on the loopback interface only: the rehearsal is not reachable from the network.
     ports:
-      - "127.0.0.1:{{ backend_port }}:{{ backend_port }}"
+      - "{{ local_bind_address }}:{{ backend_port }}:{{ backend_port }}"
 {%- for worker in (["celery_worker", "celery_beat"] if use_celery else []) + (["taskiq_worker", "taskiq_scheduler"] if use_taskiq else []) + (["arq_worker"] if use_arq else []) %}
 
   {{ worker }}:
@@ -58,6 +58,6 @@ services:
       args:
         - VITE_API_URL=http://localhost:{{ backend_port }}
     ports:
-      - "127.0.0.1:{{ frontend_port }}:80"
+      - "{{ local_bind_address }}:{{ frontend_port }}:80"
 {%- endif %}
 {%- endif %}

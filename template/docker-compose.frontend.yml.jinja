@@ -3,8 +3,9 @@
 # Usage: docker compose -f docker-compose.frontend.yml up -d --build
 #
 # The backend must be running first (docker compose up -d). VITE_API_URL is baked into the
-# bundle at build time and must be reachable by the browser: set PUBLIC_HOST when you open the
-# app from another machine, then rebuild.
+# bundle at build time and must be reachable by the browser. Both ports are published on
+# {{ local_bind_address }} only: from another machine, forward both through an SSH tunnel and
+# the default address works unchanged (docs/en/getting-started.md).
 
 services:
   frontend:
@@ -12,10 +13,10 @@ services:
       context: ./frontend
       dockerfile: Dockerfile
       args:
-        - VITE_API_URL=${VITE_API_URL:-http://${PUBLIC_HOST:-localhost}:{{ backend_port }}}
+        - VITE_API_URL=${VITE_API_URL:-http://localhost:{{ backend_port }}}
     container_name: {{ project_slug }}_frontend
     ports:
-      - "{{ frontend_port }}:80"
+      - "{{ local_bind_address }}:{{ frontend_port }}:80"
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost/"]
