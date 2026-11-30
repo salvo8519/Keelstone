@@ -110,7 +110,10 @@ line) uses the owner login through system sessions, each logged with its reason.
 A generated project implements controls that ISO/IEC 27001:2022 and SOC 2 ask for, each backed
 by a file or a test. It supports an audit; it does not replace the organization's own
 controls. The [full map](docs/en/concepts/security-controls.md) lists every control, its
-evidence and what remains with the organization. Paths below are those of a generated project
+evidence and what remains with the organization. The same holds for personal data: the
+template provides tenant segregation, two-phase account deletion, pseudonymised audit records
+and bounded retention of outgoing e-mails, while compliance with data protection law remains
+with whoever deploys and operates the service. Paths below are those of a generated project
 (in this repository, under `template/backend/`).
 
 | Control | ISO 27001 | SOC 2 | Evidence |
